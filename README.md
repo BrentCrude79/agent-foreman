@@ -61,6 +61,28 @@ Requirements: Go (the version in `go.mod`), Git, and for remote test hosts an
 SSH client with key login. The optional local-model features need a model host
 (see "Local models").
 
+Prebuilt binaries for Windows (x64, ARM64), macOS (Intel, Apple silicon) and
+Linux (x64, ARM64) are on the
+[Releases page](https://github.com/BrentCrude79/agent-foreman/releases); they
+replace the `go build` line below. Check the archive against `SHA256SUMS`,
+unpack it and put `foreman` (`foreman.exe` on Windows) on your PATH. The
+binaries are not code-signed, so the first run of a browser download meets a
+one-time warning:
+
+- macOS blocks it. Before the first run, remove the download flag with
+  `xattr -d com.apple.quarantine foreman`; after a blocked run, allow it under
+  System Settings > Privacy & Security.
+- Windows SmartScreen may say "Windows protected your PC": choose More info >
+  Run anyway, or unblock the zip before unpacking it (right-click > Properties
+  > Unblock).
+
+The release builds are reproducible: a clean clone at the release tag, built
+with the Go version named in the release notes, `CGO_ENABLED=0` and
+`go build -trimpath -ldflags "-s -w -buildid=" -o foreman .` for the same
+`GOOS` and `GOARCH`, gives the same bytes. On Windows, clone with
+`git clone -c core.autocrlf=false` so the two embedded text files keep their LF
+line endings.
+
 ```
 go build -o foreman .          # or: go install
 ./foreman                      # prints the command list
