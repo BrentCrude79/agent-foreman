@@ -1,11 +1,33 @@
 # Agent Foreman
 
-Agent Foreman is a job-bookkeeping tool for people who let coding agents write
-their code. It does the unglamorous work around an agent's commits: it lands
-them in a scratch worktree, builds, vets and tests them across your machines,
-separates new failures from ones the base already had, queues long jobs, plans
-outside reviews, and searches the code without sending anything private to a
-model host.
+**Make your coding agent go further.** Agent Foreman does the bookkeeping
+around a coding agent's commits, so the agent spends its tokens and attention
+on the code instead of on builds, logs and waiting.
+
+- **Lands commits safely.** Cherry-picks agent commits into a scratch git
+  worktree, builds, vets and tests them, and writes a verdict of at most 40
+  lines instead of pages of logs.
+- **Tells new failures from old ones.** Compares with a recorded baseline of
+  the base revision and reruns failing tests alone (up to a limit you set), so
+  flaky and pre-existing failures are labelled as such, not as new.
+- **Puts your other machines to work.** Runs test suites on any host you reach
+  over SSH, with per-host slots and a file-based job queue.
+- **Plans outside code reviews.** Routes each commit range, by the risk grade
+  you give it, to the reviewers you configure (other cloud models, flat-rate
+  plans or local models), writes their briefs, launches them and merges the
+  findings into one triage file.
+- **Searches code locally.** A symbol map, grep and an optional
+  embedding-and-reranker pair on a machine you own, so the agent spends fewer
+  tokens hunting.
+- **Keeps private data in.** Code that search sends to a model host passes path
+  filters and a fail-closed secret and deny-word scan. No telemetry, no
+  sign-up, no Agent Foreman servers: its only network use is SSH to hosts you
+  name.
+- **Optional local-model drafts.** Tests-only coverage, bug hunts that prove
+  themselves with a failing test, and checkable first drafts on idle hardware
+  you own, behind a static safety gate (Windows; `contrib/local-model-drafts`).
+
+Website: https://agentforeman.app
 
 It is one Go program with subcommands. The product is called Agent Foreman; the
 command and the Go module are named `foreman`. It is not tied to any one coding
