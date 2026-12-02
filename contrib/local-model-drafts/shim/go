@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Safety gate shim: checks the command and the worktree's changed files (drafts_gate.py), then runs the real go with
+# no module downloads, no toolchain downloads, no cgo, and a dead proxy for any HTTP client. Exit 3 = refused.
+# No git here (git reads the .git the model can write; the gate finds the worktree from the working folder and
+# checks its .git itself); variables that would make go run another program or another toolchain are dropped; no
+# go.work, no go settings file, no version-control stamping.
+unset GOCACHEPROG GOROOT GOTOOLDIR GOAUTH GOEXPERIMENT GODEBUG GOOS GOARCH GOFIPS140 CC CXX
+unset GOARM GOAMD64 GOARM64 GO386 GOMIPS GOMIPS64 GOPPC64 GORISCV64 GOWASM
+for v in $(compgen -e | grep '^GIT_'); do unset "$v"; done
+# Nothing of the shim's own settings comes from the environment (a model command could set it): every DRAFTS_*
+# goes, and drafts.env beside the scripts is read literally. Python, go and gofmt must be absolute paths there.
+for v in $(compgen -v | grep '^DRAFTS_'); do unset "$v"; done
+SHIM_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SHIM_ENV_HELPER="$SHIM_DIR/../drafts-env.sh"
+. "$SHIM_ENV_HELPER" 2>/dev/null || { echo "drafts shim: drafts-env.sh missing; refused" >&2; exit 3; }
+load_drafts_env_literal "$SHIM_DIR/.."
+PY=${DRAFTS_PYTHON:-}
+drafts_abs_path "$PY" && [ -x "$PY" ] || { echo "drafts shim: DRAFTS_PYTHON in drafts.env is not an absolute path to Python; refused" >&2; exit 3; }
+REAL_GO=${DRAFTS_GO:-}
+drafts_abs_path "$REAL_GO" && [ -x "$REAL_GO" ] || { echo "drafts shim: DRAFTS_GO in drafts.env is not an absolute path to go; refused" >&2; exit 3; }
+"$PY" -I "$SHIM_DIR/../drafts_gate.py" shim go - "$@" || exit 3
+export "GOFLAGS=-mod=readonly -buildvcs=false" GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=0 GOSUMDB=off GOWORK=off GOENV=off GO111MODULE=on
+export HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=
+exec "$REAL_GO" "$@"

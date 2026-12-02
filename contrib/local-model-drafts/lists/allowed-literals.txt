@@ -1,0 +1,5 @@
+# Gate list: string literals that stay allowed although a refused-literals fragment matches them. EXACT match
+# only, one literal per line (the text between the quotes, as written). Blank lines and # lines are ignored.
+# The file must exist (a missing list makes the gate refuse), but it may hold no entries.
+# Example entry (remove the leading # to use it):
+# fixtures/example_private_fixture

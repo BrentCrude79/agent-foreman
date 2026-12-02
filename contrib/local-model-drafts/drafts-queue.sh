@@ -1,0 +1,533 @@
+#!/usr/bin/env bash
+# Standing queue runner for local-model drafts. See README.md.
+# Usage:
+#   bash drafts-queue.sh [run] [--dry-run]    run until <queue>/STOP exists
+#   bash drafts-queue.sh combine <tag>        one local commit of every accepted test in done/ since the last combine
+#   bash drafts-queue.sh status               counts, the next job, the gate's JSON line
+# Never runs by itself, never starts a scheduled task. Does not edit the gate scripts; it only CALLS
+# wait-window.ps1 -Check. Settings come from drafts.env (see drafts.env.example); a variable already in the
+# environment wins. Environment (tests / dry run): DRAFTS_ROOT DRAFTS_RUNS DRAFTS_BRIEFS DRAFTS_RUN DRAFTS_GATE
+# DRAFTS_GRADE DRAFTS_TOPUP DRAFTS_COMBINE DRAFTS_NOW(HHMM) DRAFTS_EPOCH DRAFTS_POLL DRAFTS_RETRY DRAFTS_MAXLOOPS
+# DRAFTS_HEAVY DRAFTS_GATE_LOG DRAFTS_PYTHON DRAFTS_REPO PEAK_LEAD_MIN.
+set -u
+T=${DRAFTS_TOOLS:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}   # DRAFTS_TOOLS: tests only
+. "$T/drafts-env.sh" || exit 2
+load_drafts_env "$T"
+HOME_DIR=${DRAFTS_HOME:-$HOME/.agent-foreman/drafts}
+# The repository table: DRAFTS_REPOS="key=path key2=path2"; the first key is the default repository. A job may name
+# another key in an 11th field; another repository is for logtriage jobs only (no grading, no coverage). run_one
+# sets REPO and REPO_WIN for the job (bash dynamic scope reaches the helpers).
+DEFAULT_REPO=""; for _kv in ${DRAFTS_REPOS:-}; do DEFAULT_REPO=${_kv%%=*}; break; done
+repo_path() {
+  local kv
+  for kv in ${DRAFTS_REPOS:-}; do
+    [ "${kv%%=*}" = "$1" ] || continue
+    if [ "$1" = "$DEFAULT_REPO" ] && [ -n "${DRAFTS_REPO:-}" ]; then echo "$DRAFTS_REPO"; else echo "${kv#*=}"; fi   # DRAFTS_REPO: tests only
+    return 0
+  done
+  return 1
+}
+repo_win() { local p; p=$(repo_path "$1") || return 1; cygpath -w "$p" 2>/dev/null || echo "$p"; }
+REPO=$(repo_path "$DEFAULT_REPO" 2>/dev/null || true)
+ST=${DRAFTS_STATE:-$HOME_DIR/state}   # the model runner's state folder (capped.json marks); DRAFTS_STATE: tests only
+PKG_ROOTS=${DRAFTS_PKG_ROOTS:-internal|cmd}   # top-level folders a job's package may live under
+# It becomes part of the job-field patterns, so it must be plain folder names: refused otherwise.
+_re_roots='^[A-Za-z0-9_-]+([|][A-Za-z0-9_-]+)*$'
+[[ $PKG_ROOTS =~ $_re_roots ]] || { echo "DRAFTS_PKG_ROOTS must be folder names separated by | (letters, digits, _ and -): '$PKG_ROOTS'"; exit 2; }
+CONT_MAX=2                    # continuation links per draft
+QROOT=${DRAFTS_ROOT:-$HOME_DIR/queue}
+RUNS=${DRAFTS_RUNS:-$HOME_DIR/runs/fq}
+RUNS_TOP=$(dirname "$RUNS")
+BDIR=${DRAFTS_BRIEFS:-$HOME_DIR/briefs}
+B=$(cygpath -w "$BDIR" 2>/dev/null || echo "$BDIR")
+WAIT=$(cygpath -w "$T/wait-window.ps1" 2>/dev/null || echo "$T/wait-window.ps1")
+GATE_LOG=${DRAFTS_GATE_LOG:-$T/gate.log}   # the shims' default too: gate.log beside the scripts
+PY=$(command -v "${DRAFTS_PYTHON:-python3}" 2>/dev/null || true)
+[ -x "$PY" ] || { echo "Python (DRAFTS_PYTHON) not found"; exit 2; }
+# Draft jobs inherit this PATH; a store stub named python must never answer for the real one.
+export PATH="$(dirname "$PY"):$PATH"
+LOGFILE=$QROOT/queue.log
+POLL=${DRAFTS_POLL:-60}
+RETRY=${DRAFTS_RETRY:-600}
+HEAVY_PKGS=${DRAFTS_HEAVY-}   # packages whose grading runs the whole package suite (space separated; default none)
+# The quiet window (DRAFTS_QUIET_START / DRAFTS_QUIET_END as HH:MM; both empty = no window): no new job starts inside
+# it, nor in the PEAK_LEAD_MIN minutes before it.
+QUIET_ON=0; QUIET_START_MIN=0; QUIET_END_MIN=0
+PEAK_LEAD_MIN=${PEAK_LEAD_MIN:-25}
+hm_min() { local re='^([01]?[0-9]|2[0-3]):([0-5][0-9])$'; [[ $1 =~ $re ]] || return 1; echo $(( 10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]} )); }
+if [ -n "${DRAFTS_QUIET_START:-}${DRAFTS_QUIET_END:-}" ]; then
+  QUIET_START_MIN=$(hm_min "${DRAFTS_QUIET_START:-}") && QUIET_END_MIN=$(hm_min "${DRAFTS_QUIET_END:-}") \
+    || { echo "DRAFTS_QUIET_START and DRAFTS_QUIET_END must both be HH:MM"; exit 2; }
+  QUIET_ON=1
+fi
+TOPUP_EVERY=1800              # 30 min: keep the queue filled while meaningful work exists
+TOPUP_MAX=12                  # queue capacity
+TOPUP_LOW=4                   # top up when fewer than this many jobs are pending
+export DRAFTS_ROOT=$QROOT DRAFTS_BRIEFS=$BDIR
+
+MODE=run; DRY=0; COMBINE_TAG=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    run|status) MODE=$1; shift ;;
+    combine) MODE=combine; COMBINE_TAG=${2:-}; shift; [ $# -gt 0 ] && shift ;;
+    --dry-run) DRY=1; shift ;;
+    *) echo "unknown argument $1"; exit 2 ;;
+  esac
+done
+if [ $DRY = 1 ]; then
+  # A dry run never touches a model, the gate scripts, git or the real queue.
+  [ "$QROOT" = "$HOME_DIR/queue" ] && { echo "refused: --dry-run needs DRAFTS_ROOT pointing at a test folder"; exit 2; }
+  [ -z "${DRAFTS_GATE:-}" ] && { echo "refused: --dry-run needs DRAFTS_GATE"; exit 2; }
+  [ "$MODE" = run ] && { [ -z "${DRAFTS_RUN:-}" ] || [ -z "${DRAFTS_GRADE:-}" ]; } && { echo "refused: --dry-run needs DRAFTS_RUN and DRAFTS_GRADE"; exit 2; }
+fi
+[ "$MODE" != status ] && [ -z "$DEFAULT_REPO" ] && { echo "DRAFTS_REPOS is not set (key=path, first key = default repository)"; exit 2; }
+for d in pending running done held; do mkdir -p "$QROOT/$d"; done
+mkdir -p "$RUNS"
+. "$T/drafts-lib.sh"
+
+# ---------- helpers ----------
+now_min() { local h=${DRAFTS_NOW:-$(date +%H%M)}; h=$((10#$h)); echo $(( (h / 100) * 60 + h % 100 )); }
+now_epoch() { echo "${DRAFTS_EPOCH:-$(date +%s)}"; }
+# True from PEAK_LEAD_MIN before the quiet window starts until it ends (a window may cross midnight).
+late_start() { echo $(( (QUIET_START_MIN - PEAK_LEAD_MIN + 1440) % 1440 )); }
+late() {
+  [ "$QUIET_ON" = 1 ] || return 1
+  local m s; m=$(now_min); s=$(late_start)
+  if [ "$s" -le "$QUIET_END_MIN" ]; then [ "$m" -ge "$s" ] && [ "$m" -lt "$QUIET_END_MIN" ]
+  else [ "$m" -ge "$s" ] || [ "$m" -lt "$QUIET_END_MIN" ]; fi
+}
+late_msg() { printf 'after %02d:%02d: no new job until %s' $(( $(late_start) / 60 )) $(( $(late_start) % 60 )) "$DRAFTS_QUIET_END"; }
+fq_sleep() { sleep "$1"; }
+LASTMSG=""
+log_once() { [ "$LASTMSG" = "$1" ] && return; LASTMSG=$1; fq_log "$1"; }
+
+GATE_JSON=""; GATE_RC=1; GATE_OPEN=0; GATE_NIGHT=0; GATE_AWAY=0; GATE_WHY=""
+gate_check() {
+  local re_json='^\{.*"ok".*\}$' re_n='"night"[[:space:]]*:[[:space:]]*true' re_a='"away"[[:space:]]*:[[:space:]]*true'
+  if [ -n "${DRAFTS_GATE:-}" ]; then GATE_JSON=$("$DRAFTS_GATE" 2>&1); GATE_RC=$?
+  else GATE_JSON=$(powershell.exe -NoProfile -File "$WAIT" -Check 2>&1 | tr -d '\r' | tail -1); GATE_RC=${PIPESTATUS[0]}; fi
+  GATE_OPEN=0; GATE_NIGHT=0; GATE_AWAY=0
+  if ! [[ $GATE_JSON =~ $re_json ]]; then
+    GATE_WHY="gate closed: -Check printed no JSON (switch missing?): $(echo "$GATE_JSON" | head -c 120)"
+    return 1
+  fi
+  [[ $GATE_JSON =~ $re_n ]] && GATE_NIGHT=1
+  [[ $GATE_JSON =~ $re_a ]] && GATE_AWAY=1
+  if [ "$GATE_RC" -eq 0 ]; then GATE_OPEN=1; return 0; fi
+  GATE_WHY="gate closed (rc=$GATE_RC): $GATE_JSON"
+  return 1
+}
+
+is_heavy_pkg() { local p; for p in $HEAVY_PKGS; do [ "$1" = "$p" ] && return 0; done; return 1; }
+heavy_grading() { case $1 in cover|testgap|fixtest) is_heavy_pkg "$2" ;; *) return 1 ;; esac; }
+
+pending_names() { ls "$QROOT/pending" 2>/dev/null | LC_ALL=C sort | grep -E '^[123]-[01]-[0-9]{14}-[a-z0-9-]+\.job$'; }
+
+# Parse and validate a job file. Sets J_id J_kind J_brief J_base J_turns J_pkg J_other J_tags J_files J_re.
+# Every field is checked here again: nothing from a file reaches a command unchecked.
+parse_job() {  # $1 = path, $2 = file name
+  local extra="" fid
+  J_id=""; J_kind=""; J_brief=""; J_base=""; J_turns=""; J_pkg=""; J_other=""; J_tags=""; J_files=""; J_re=""; J_repo=""
+  read -r J_id J_kind J_brief J_base J_turns J_pkg J_other J_tags J_files J_re J_repo extra < "$1" 2>/dev/null || [ -n "$J_re" ] || return 1
+  [ -n "$extra" ] && return 1
+  # No 11th field = the default repository; another key must be in repo_path's table and the job a logtriage.
+  [ -z "$J_repo" ] && J_repo=$DEFAULT_REPO
+  repo_path "$J_repo" > /dev/null || return 1
+  if [ "$J_repo" != "$DEFAULT_REPO" ]; then
+    [ "$J_kind" = logtriage ] || return 1
+  fi
+  local r_id='^[a-z0-9-]+$' r_hex='^[0-9a-f]{7,40}$' r_brief='^[A-Za-z0-9._-]+\.md$' r_turns='^[0-9]{1,4}$'
+  local r_pkg="^($PKG_ROOTS)/[A-Za-z0-9._/-]+\$" r_tags='^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$' r_files='^[A-Za-z0-9._/,-]+$'
+  local r_re='^[A-Za-z0-9_^$|()./*+?-]+$'
+  [[ $J_id =~ $r_id ]] || return 1
+  fid=${2#*-*-*-}; fid=${fid%.job}
+  [ "$fid" = "$J_id" ] || return 1
+  case $J_kind in hunt|cover|testgap|fixtest|logtriage) ;; *) return 1 ;; esac
+  [[ $J_brief =~ $r_brief ]] || return 1
+  [[ $J_base =~ $r_hex ]] || return 1
+  [[ $J_turns =~ $r_turns ]] || return 1
+  if [ "$J_repo" = "$DEFAULT_REPO" ] || [ "$J_pkg" != - ]; then [[ $J_pkg =~ $r_pkg ]] || return 1; fi   # another repository may give "-"
+  case $J_pkg in *..*) return 1 ;; esac
+  [ "$J_other" = - ] || [[ $J_other =~ $r_hex ]] || return 1
+  [ "$J_tags" = - ] || [[ $J_tags =~ $r_tags ]] || return 1
+  [ "$J_files" = - ] || { [[ $J_files =~ $r_files ]] && case $J_files in *..*) false ;; esac; } || return 1
+  [ "$J_re" = - ] || [[ $J_re =~ $r_re ]] || return 1
+  return 0
+}
+
+hold_file() {  # $1 = path in pending/running, $2 = reason, $3 = id
+  local base; base=$(basename "$1")
+  mkdir -p "$RUNS/$3"; echo "$2" > "$RUNS/$3/reason.txt"
+  mv "$1" "$QROOT/held/$base"
+  fq_log "held $3: $2"
+}
+
+cover_json_for() { echo "$RUNS/$1/cover.json"; }
+
+PICK=""
+pick_job() {
+  local f p
+  PICK=""
+  while IFS= read -r f; do
+    p=$QROOT/pending/$f
+    if ! parse_job "$p" "$f"; then
+      mkdir -p "$RUNS/bad"; fq_log "held $f: malformed job file"
+      mv "$p" "$QROOT/held/$f"; continue
+    fi
+    if [ "$GATE_NIGHT" = 0 ] && [ "$GATE_AWAY" = 0 ] && heavy_grading "$J_kind" "$J_pkg"; then
+      log_once "deferred heavy-package job(s) while the user is present and it is not night (first: $J_id)"
+      continue
+    fi
+    case $J_kind in cover|testgap)
+      if [ ! -f "$(cover_json_for "$J_id")" ]; then hold_file "$p" "no coverage sweep at $RUNS/$J_id/cover.json" "$J_id"; continue; fi ;;
+    esac
+    [ -f "$BDIR/$J_brief" ] || { hold_file "$p" "brief $J_brief is gone" "$J_id"; continue; }
+    PICK=$f; return 0
+  done < <(pending_names)
+  return 1
+}
+
+# ---------- grader bookkeeping (one at a time, beside the next model job) ----------
+GPID=""; GID=""; GKIND=""; GRD=""; GFILE=""; GPKG=""; GBASE=""
+finalize_grader() {
+  [ -z "$GPID" ] && return 0
+  wait "$GPID"
+  [ -f "$GRD/$GID.gradelog" ] && cat "$GRD/$GID.gradelog" >> "$LOGFILE"
+  local v; v=$(fq_verdict "$GKIND" "$GID" "$GRD")
+  local name; name=$(basename "$GFILE")
+  if [ "$v" = ACCEPT ]; then mv "$GFILE" "$QROOT/done/$name"; else mv "$GFILE" "$QROOT/held/$name"; fi
+  # An accepted cover/testgap test is copied out of its worktree by `combine`, so that worktree stays until then.
+  if [ "$v" != ACCEPT ] || [ "$GKIND" = fixtest ]; then fq_cleanup_wt "$GID"; fi
+  fq_log "result $GID $GKIND $GPKG $v"
+  GPID=""
+}
+poll_grader() { [ -n "$GPID" ] && ! kill -0 "$GPID" 2>/dev/null && finalize_grader; return 0; }
+
+# ---------- one job ----------
+EMPTY=0; STOPNOW=0
+run_one() {  # $1 = file name (already parsed: J_*)
+  local f=$1 id=$J_id kind=$J_kind brief=$J_brief base=$J_base turns=$J_turns pkg=$J_pkg other=$J_other
+  local tags=$J_tags files=$J_files re=$J_re repo=$J_repo
+  # This job's repository; the helpers it calls see these (dynamic scope), the main loop keeps the default one.
+  local REPO REPO_WIN; REPO=$(repo_path "$repo"); REPO_WIN=$(repo_win "$repo")
+  local RD=$RUNS/$id L
+  mkdir -p "$RD"; L=$RD/$id.log
+  mv "$QROOT/pending/$f" "$QROOT/running/$f" || { fq_log "could not claim $f"; return; }
+  fq_cleanup_wt "$id"
+  local g0; g0=$(gatelines)
+  fq_log "start $id ($pkg at $base$( [ "$repo" = "$DEFAULT_REPO" ] || echo ", repository $repo"))"
+  fq_run_job "$id" "$brief" "$base" "$turns" "$kind" "$L"
+  local rc=$?
+  fq_log "end $id rc=$rc $(grep -a '^Outcome:' "$L" | tail -1)"
+  if [ $rc -eq 8 ]; then
+    fq_log "the rule closed (yield, game, quiet window or another model in use); $id goes back to pending unchanged; next try in ${RETRY}s (a game signal must stay quiet for 10 minutes)"
+    fq_cleanup_wt "$id"; mv "$QROOT/running/$f" "$QROOT/pending/$f"
+    fq_sleep "$RETRY"; return
+  fi
+  if [ $rc -eq 6 ] || [ $rc -eq 7 ]; then
+    fq_log "exit $rc (6 = not enough free graphics memory, 7 = another local job running): $id back to pending, retry in ${RETRY}s"
+    fq_cleanup_wt "$id"; mv "$QROOT/running/$f" "$QROOT/pending/$f"
+    fq_sleep "$RETRY"; return
+  fi
+  # A turn-limit run is graded like a finished one when it left changes.
+  if [ $rc -eq 3 ] && [ "$kind" != hunt ] && [ "$kind" != logtriage ] && fq_has_changes "$id" "$L"; then
+    fq_log "$id hit the turn limit with changes; graded anyway"
+    rc=0
+  fi
+  local got; got=$(fq_got "$kind" "$rc" "$L")
+  if [ -z "$got" ]; then
+    EMPTY=$((EMPTY + 1))
+    fq_log "$id came back empty (rc=$rc; $EMPTY in a row)"
+    fq_cleanup_wt "$id"
+    hold_file "$QROOT/running/$f" "empty result (rc=$rc)" "$id"
+    if [ $EMPTY -ge 3 ]; then
+      fq_log "stop: three empty results in a row; last was $id"
+      STOPNOW=1
+    fi
+    return
+  fi
+  EMPTY=0
+  # A draft (dr-*, a logtriage job that writes code) that left changes gets the same checks as the test-writing
+  # kinds; one that changed nothing has nothing to judge (and may rightly have run no go command).
+  local gated=0
+  if [ "$kind" != logtriage ]; then gated=1
+  else case $id in dr-*) fq_has_changes "$id" "$L" && gated=1 ;; esac
+  fi
+  if [ $gated = 1 ]; then
+    if [ "$(gatelines)" -le "$g0" ]; then
+      fq_cleanup_wt "$id"
+      hold_file "$QROOT/running/$f" "no command went through the safety gate" "$id"
+      # A test-writing job must run go, so no gate line means the shims may not be in use: stop the queue. A draft
+      # may write code and run out of turns before running go; holding that one job is enough.
+      if [ "$kind" = logtriage ]; then
+        fq_log "held: $id (a draft) changed files but ran no command through the safety gate"
+      else
+        fq_log "stop: $id ran no command through the safety gate; the gate may not be in use"
+        STOPNOW=1
+      fi
+      return
+    fi
+    if ! fq_file_gate "$id" "$RD/$id.gate"; then
+      fq_log "gate refused $id's files, nothing of it run: $(head -c 300 "$RD/$id.gate")"
+      fq_cleanup_wt "$id"
+      hold_file "$QROOT/running/$f" "safety gate refused the files" "$id"
+      return
+    fi
+  fi
+  case $kind in
+    hunt)
+      fq_hunt_checks "$id" "$base" "$pkg" "$other" "$tags" "$RD" "$got"
+      fq_cleanup_wt "$id"
+      mv "$QROOT/running/$f" "$QROOT/done/$f"
+      fq_log "result $id hunt $pkg collected: $(grep -a -E '^(ok|FAIL|--- FAIL)' "$RD/$id.checks" | head -4 | tr '\n' ' ') $got"
+      ;;
+    logtriage)
+      cp "$L" "$RD/report.md"
+      mv "$QROOT/running/$f" "$QROOT/done/$f"
+      fq_log "result $id logtriage report at $RD/report.md"
+      fq_continue "$id" "$brief" "$turns" "$pkg" "$RD/report.md" "$repo"
+      ;;
+    cover|testgap|fixtest)
+      finalize_grader        # at most one grader at a time
+      local W; W=$(fq_wt_path "$id")
+      ( fq_grade_cmd "$kind" "$id" "$pkg" "$files" "$re" "$(cover_json_for "$id")" "$W" "$RD" ) > "$RD/$id.gradelog" 2>&1 &
+      GPID=$!; GID=$id; GKIND=$kind; GRD=$RD; GFILE=$QROOT/running/$f; GPKG=$pkg; GBASE=$base
+      fq_lowprio "$GPID"
+      ;;
+  esac
+}
+
+# ---------- continuation drafts ----------
+# A draft (dr-*) that used all its turns, wrote its report through the 20-turn wrap-up (the
+# -capped.json run-model-task.ps1 leaves) and left changes gets a continuation: its work is committed on its
+# worker branch (local branch drafts/draft-<id> marks it; never master, never pushed), and <root>-k<n> is queued
+# at that commit, prio 1, with the same turns and a brief made of the continuation note, the first brief and
+# this run's report. At most CONT_MAX links per draft; a chain that runs out again is left for Claude.
+fq_continue() {  # $1 id, $2 brief, $3 turns, $4 pkg, $5 report, $6 repo key (default: the default repository)
+  local id=$1 brief=$2 turns=$3 pkg=$4 report=$5 repo=${6:-$DEFAULT_REPO} root n=0 nid nb W sha rootbrief rj re='^(.+)-k([0-9]+)$'
+  local D8='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' D6='[0-9][0-9][0-9][0-9][0-9][0-9]'
+  local G
+  case $id in dr-*) ;; *) return 0 ;; esac
+  # The stamp digits keep dr-a from matching dr-a-k1's file.
+  ls "$ST"/run-cc-fq-"$id"-$D8-$D6-capped.json > /dev/null 2>&1 || return 0
+  root=$id
+  if [[ $id =~ $re ]]; then root=${BASH_REMATCH[1]}; n=$((10#${BASH_REMATCH[2]})); fi
+  if [ $n -ge $CONT_MAX ]; then
+    fq_log "continuation: $id ran out of turns again; chain limit ($CONT_MAX links) reached, not continued; Claude grades it as it is"
+    return 0
+  fi
+  W=$(fq_wt_path "$id")
+  [ -d "$W" ] || { fq_log "continuation: $id's worktree is gone; not continued"; return 0; }
+  rootbrief=$brief
+  if [ "$root" != "$id" ]; then
+    rj=$(ls "$QROOT"/done/[0-9]-[0-9]-$D8$D6-"$root".job 2>/dev/null | head -1)
+    rootbrief=""; [ -n "$rj" ] && rootbrief=$(cut -d' ' -f3 "$rj")
+  fi
+  [ -n "$rootbrief" ] && [ -f "$BDIR/$rootbrief" ] || { fq_log "continuation: $id's first brief ($rootbrief) is gone; not continued"; return 0; }
+  # Before any git runs in the model's worktree, its .git must be a plain file that points at this worktree's own
+  # folder in the repository; the runner's git there runs with no hooks and no fsmonitor. The same check as every
+  # other runner git (fq_wt_git_ok, drafts-lib.sh).
+  fq_wt_git_ok "$W" || { fq_log "continuation: $id: its worktree's .git does not point into the repository; not continued, nothing committed"; return 0; }
+  G=(fq_git -C "$W")
+  [ -n "$("${G[@]}" status --porcelain --untracked-files=all 2>/dev/null)" ] || { fq_log "continuation: $id left no changes; not continued"; return 0; }
+  # The next link starts from this commit, where nothing the model wrote counts as changed any
+  # more, so the gate (which judges changed files) would never see it again. The gate judges it here instead, and a
+  # refusal ends the chain (the reason is not logged: it may quote a refused literal).
+  if ! "$PY" -I "$T/drafts_gate.py" check "$W" > /dev/null 2>&1; then
+    fq_log "continuation: $id: the safety gate refuses a file it changed; not continued, nothing committed; grade it as it is"
+    return 0
+  fi
+  "${G[@]}" add -A > /dev/null 2>&1
+  "${G[@]}" commit -q --no-verify -m "Draft $id (ran out of turns; a continuation follows; never merged as is)" > /dev/null 2>&1
+  [ -z "$("${G[@]}" status --porcelain --untracked-files=all 2>/dev/null)" ] || { fq_log "continuation: $id: could not commit its work; not continued"; return 0; }
+  sha=$("${G[@]}" rev-parse --short HEAD 2>/dev/null)
+  [ -n "$sha" ] || { fq_log "continuation: $id: no commit; not continued"; return 0; }
+  fq_git -C "$REPO" branch -f "drafts/draft-$id" "$sha" > /dev/null 2>&1
+  nid=$root-k$((n + 1)); nb=draft-$nid.md
+  {
+    echo "CONTINUATION job (the runner queues continuation drafts). Your earlier run of this same brief ($id) used all its turns. Its work, and the work of the runs before it, is already in this worktree (base $sha, local branch drafts/draft-$id), and its final report is at the end of this brief. Do NOT redo or rewrite work that is finished. First read the files that report lists as changed. Then do only what it lists as not done or left undone, plus any brief item it does not mention. Keep every TODO marker as it is, unless the brief settles it. Search with the Grep tool and list folders with the Glob tool. Your final message follows the brief's format, and also says which of the earlier report's undone items you finished."
+    echo; echo "---- THE BRIEF ----"; echo; cat "$BDIR/$rootbrief"
+    echo; echo "---- YOUR EARLIER RUN'S FINAL REPORT ($id) ----"; echo; cat "$report"
+  } > "$BDIR/.$nb.tmp" && mv -f "$BDIR/.$nb.tmp" "$BDIR/$nb"
+  if "$PY" -I "$T/drafts_enqueue.py" --prio 1 --open --kind logtriage --id "$nid" --brief "$nb" --base "$sha" \
+       --turns "$turns" --pkg "$pkg" --repo "$repo" >> "$LOGFILE" 2>&1; then
+    fq_log "continuation: $id ran out of turns; queued $nid (base $sha, branch drafts/draft-$id, prio 1, $turns turns)"
+  else
+    fq_log "continuation: $id: queuing $nid failed; chain stopped"
+  fi
+}
+
+# ---------- top-up (filler) ----------
+LAST_TOPUP_FILE=$QROOT/topup.last
+# A sweep that enqueued nothing writes "<base> <epoch>" here; no new sweep runs while the base branch is
+# unchanged, for up to ZERO_RETRY seconds.
+ZERO_TOPUP_FILE=$QROOT/topup.zero
+ZERO_RETRY=21600
+TOPUP_PID=""; ZERO_LOGGED=""
+topup_master() { echo "${DRAFTS_TOPUP_BASE:-$(fq_git -C "$REPO" rev-parse --short "${DRAFTS_BASE_BRANCH:-master}" 2>/dev/null)}"; }
+topup_due() {
+  local last=0 now zbase="" zat=0 master; now=$(now_epoch)
+  [ -f "$LAST_TOPUP_FILE" ] && last=$(cat "$LAST_TOPUP_FILE" 2>/dev/null); case $last in ''|*[!0-9]*) last=0 ;; esac
+  [ $((now - last)) -lt $TOPUP_EVERY ] && return 1
+  if [ -f "$ZERO_TOPUP_FILE" ]; then
+    read -r zbase zat < "$ZERO_TOPUP_FILE" 2>/dev/null; case $zat in ''|*[!0-9]*) zat=0 ;; esac
+    master=$(topup_master)
+    if [ -n "$zbase" ] && [ "$zbase" = "$master" ] && [ $((now - zat)) -lt $ZERO_RETRY ]; then
+      [ "$ZERO_LOGGED" = "$zbase" ] || { fq_log "top-up: skipped; the last sweep at master $zbase found no work (next sweep when master moves, or after 6 h)"; ZERO_LOGGED=$zbase; }
+      return 1
+    fi
+  fi
+  return 0
+}
+# The sweep runs in the background while the model works; at most one at a time. The runner waits for it before it
+# exits.
+topup_start() {
+  if [ -n "$TOPUP_PID" ]; then
+    kill -0 "$TOPUP_PID" 2>/dev/null && return 0
+    wait "$TOPUP_PID" 2>/dev/null; TOPUP_PID=""
+  fi
+  topup_due || return 0
+  topup &
+  TOPUP_PID=$!
+}
+topup() {
+  local now; now=$(now_epoch)
+  topup_due || return 1
+  echo "$now" > "$LAST_TOPUP_FILE"          # recorded first: a failed sweep is not retried for 6 hours
+  local tag base TD light=1 maxgen=12 lines n=0 heavyskip=0
+  tag="q$(date +%m%d%H)"
+  [ -n "${DRAFTS_TOPUP:-}" ] || { fq_log "top-up: DRAFTS_TOPUP is not set; no sweep to run"; return 1; }
+  [ "$GATE_NIGHT" = 1 ] || [ "$GATE_AWAY" = 1 ] && { light=0; maxgen=12; }
+  TD=$RUNS/topup-$tag; mkdir -p "$TD"
+  fq_log "top-up: fewer than $TOPUP_LOW jobs pending and the gate is open; sweep and briefs for tag $tag (light packages only: $light)"
+  # The hook prints one job per line: "<id> <kind> <brief> <pkg> <files> <re>"; it may leave cover.json and base.txt in $TD.
+  lines=$("$DRAFTS_TOPUP" "$tag" "$maxgen" "$TD")
+  [ -z "${base:-}" ] && base=$(cat "$TD/base.txt" 2>/dev/null || echo "")
+  [ -z "$base" ] && base=${DRAFTS_TOPUP_BASE:-}
+  local id kindw brief pkg files re
+  while read -r id kindw brief pkg files re; do
+    [ -z "$id" ] && continue
+    [ $n -ge $TOPUP_MAX ] && break
+    if [ "$light" = 1 ] && is_heavy_pkg "$pkg"; then fq_log "top-up: $id skipped (heavy package $pkg while the user is present)"; heavyskip=$((heavyskip + 1)); continue; fi
+    if ls "$QROOT/pending" "$QROOT/running" 2>/dev/null | grep -q -- "-$id\.job$"; then continue; fi
+    [ -f "$TD/cover.json" ] && { mkdir -p "$RUNS/$id"; cp "$TD/cover.json" "$RUNS/$id/cover.json"; }
+    if "$PY" -I "$T/drafts_enqueue.py" --prio 3 --kind cover --id "$id" --brief "$brief" --base "$base" --turns 180 \
+         --pkg "$pkg" --files "$files" --re "$re" >> "$LOGFILE" 2>&1; then n=$((n + 1)); fi
+  done <<< "$lines"
+  fq_log "top-up: $n cover job(s) enqueued at prio 3"
+  # A sweep that skipped heavy packages found work a later (night) sweep can run, so it writes no zero-yield mark.
+  if [ $n -gt 0 ] || [ $heavyskip -gt 0 ]; then rm -f "$ZERO_TOPUP_FILE"; else echo "${base:-$(topup_master)} $now" > "$ZERO_TOPUP_FILE"; fi   # the commit the sweep ran on
+  [ $n -gt 0 ]
+}
+
+# ---------- commands ----------
+cmd_status() {
+  local p r h d
+  p=$(pending_names | wc -l); r=$(ls "$QROOT/running" 2>/dev/null | wc -l)
+  h=$(ls "$QROOT/held" 2>/dev/null | wc -l); d=$(ls "$QROOT/done" 2>/dev/null | wc -l)
+  echo "pending $p, running $r, held $h, done $d"
+  echo "next: $(pending_names | head -1)"
+  [ -f "$QROOT/STOP" ] && echo "STOP file present"
+  gate_check; echo "gate: ${GATE_JSON:-none} (rc=$GATE_RC)"
+}
+
+cmd_combine() {
+  local tag=$COMBINE_TAG
+  [[ $tag =~ ^[a-z0-9]{2,24}$ ]] || { echo "combine needs a tag [a-z0-9]{2,24}"; return 2; }
+  local listf=$QROOT/combined.list; touch "$listf"
+  local CD=$RUNS_TOP/fqc-$tag f id kind base="" ids=() pkgs="" res="" n=0 nb=0 firstbase=""
+  mkdir -p "$CD"; : > "$CD/night.tmp"
+  while IFS= read -r f; do
+    parse_job "$QROOT/done/$f" "$f" || continue
+    case $J_kind in cover|testgap) ;; *) continue ;; esac
+    grep -qx "$J_id" "$listf" && continue
+    [ "$(fq_verdict "$J_kind" "$J_id" "$RUNS/$J_id")" = ACCEPT ] || continue
+    cp "$RUNS/$J_id/$J_id.grade.json" "$CD/"
+    ids+=("$J_id"); base=$J_base; res="$res|$J_re"; n=$((n + 1))
+    [ -z "$firstbase" ] && firstbase=$J_base
+    [ "$J_base" != "$firstbase" ] && nb=1
+  done < <(ls "$QROOT/done" 2>/dev/null | LC_ALL=C sort | grep -E '^[123]-[01]-[0-9]{14}-[a-z0-9-]+\.job$')
+  [ $n -eq 0 ] && { echo "nothing accepted since the last combine"; return 0; }
+  [ $nb = 1 ] && fq_log "combine $tag: jobs have different bases; using the newest ($base); the package runs below decide"
+  # console file for the summary hook: this queue's start/end/result lines for these jobs
+  for id in "${ids[@]}"; do grep -a -E " (start|end) $id[ (]|^[0-9-]+ [0-9:]+ $id " "$LOGFILE" >> "$RUNS_TOP/fqc-$tag.console.txt"; done
+  local out
+  if [ -n "${DRAFTS_COMBINE:-}" ]; then out=$("$DRAFTS_COMBINE" "$CD" "$base" "$tag" 2>&1)
+  else
+    out=$("$PY" -I "$T/drafts_grade.py" combine "$CD" "$base" "$tag" 2>&1)
+    fq_git -C "$REPO" branch -m "worker/drafts-auto-$tag" "worker/drafts-queue-$tag" >> "$LOGFILE" 2>&1
+  fi
+  echo "$out" | tee -a "$LOGFILE"
+  # drafts_grade.py combine only runs tests named TestF<tag>...; the jobs have their own tags, so run each job's
+  # own test pattern in the combined tree here and append the result to the summary.
+  if [ -z "${DRAFTS_COMBINE:-}" ]; then
+    local W=$REPO/.claude/worktrees/cc-fa$tag-combined ver="" jid jp jr
+    for jid in "${ids[@]}"; do
+      jp=$(grep -o '"pkg": *"[^"]*"' "$RUNS/$jid/$jid.grade.json" | head -1 | sed 's/.*: *"//; s/"$//')
+      jr=$(awk -v i="$jid" 'NF>=10 && $1==i {print $10}' "$QROOT/done/"*-"$jid.job" 2>/dev/null | head -1)
+      local r_jp="^($PKG_ROOTS)/[A-Za-z0-9._/-]+\$" r_jr='^[A-Za-z0-9_^$|()./*+?-]+$'
+      [[ $jp =~ $r_jp ]] && [[ $jr =~ $r_jr ]] || continue
+      if gatedgo -C "$W" test -count=1 -run "$jr" "./$jp/" > /dev/null 2>&1; then ver="$ver- $jid ($jp $jr): ok"$'\n'
+      else ver="$ver- $jid ($jp $jr): FAIL"$'\n'; fi
+    done
+    { echo; echo "## Queue verification of each job's own tests in the combined tree"; printf '%s' "$ver"; } >> "$CD/summary.md"
+  fi
+  case $out in *"commit NONE"*) fq_log "combine $tag: no commit made; jobs stay unrecorded"; return 1 ;; esac
+  for id in "${ids[@]}"; do echo "$id" >> "$listf"; fq_cleanup_wt "$id"; done
+  fq_log "combine $tag: ${#ids[@]} accepted job(s) on worker/drafts-queue-$tag; summaries in $CD"
+  return 0
+}
+
+cmd_run() {
+  local lock=$QROOT/runner.lock opid
+  if ! mkdir "$lock" 2>/dev/null; then
+    opid=$(cat "$lock/pid" 2>/dev/null)
+    if [ -n "$opid" ] && kill -0 "$opid" 2>/dev/null; then echo "another runner is alive (pid $opid); refusing"; exit 9; fi
+    fq_log "stale runner lock (pid ${opid:-?}) removed"; rm -rf "$lock"; mkdir "$lock" || exit 9
+  fi
+  echo $$ > "$lock/pid"
+  # The value is put in now: lock is local, and the EXIT trap runs after this function has returned.
+  trap "rm -rf '$lock'" EXIT
+  # jobs a crashed runner left in running/ go back to pending (no model job runs: we hold the lock)
+  local f
+  for f in "$QROOT/running/"*.job; do [ -f "$f" ] && { fq_log "recovered $(basename "$f") from running/"; mv "$f" "$QROOT/pending/"; }; done
+  fq_log "runner started (pid $$, dry=$DRY)"
+  local loops=0
+  while :; do
+    loops=$((loops + 1))
+    if [ -n "${DRAFTS_MAXLOOPS:-}" ] && [ $loops -gt "$DRAFTS_MAXLOOPS" ]; then fq_log "loop limit reached (test)"; break; fi
+    if [ -f "$QROOT/STOP" ]; then fq_log "STOP file seen: no new job"; rm -f "$QROOT/STOP"; break; fi
+    if [ -f "$QROOT/PAUSED" ]; then fq_log "PAUSED file seen: no new job"; break; fi
+    [ $STOPNOW = 1 ] && break
+    poll_grader
+    if ! gate_check; then log_once "$GATE_WHY"; fq_sleep "$POLL"; continue; fi
+    if late; then log_once "$(late_msg)"; fq_sleep "$POLL"; continue; fi
+    LASTMSG=""
+    # Keep the queue filled. Top up as soon as fewer than TOPUP_LOW jobs are pending (at most once per TOPUP_EVERY),
+    # not only after the queue has drained. The sweep runs in the background (topup_start), so it does not hold
+    # the model idle.
+    if [ "$(pending_names | wc -l)" -lt "$TOPUP_LOW" ]; then topup_start; fi
+    # Check STOP, the gate and the no-start rule again right before a start (a top-up can run past a window end
+    # or past the no-start time).
+    if [ -f "$QROOT/STOP" ]; then fq_log "STOP file seen after the top-up: no new job"; rm -f "$QROOT/STOP"; break; fi
+    if [ -f "$QROOT/PAUSED" ]; then fq_log "PAUSED file seen: no new job"; break; fi
+    if ! gate_check; then log_once "$GATE_WHY"; fq_sleep "$POLL"; continue; fi
+    if late; then log_once "$(late_msg)"; fq_sleep "$POLL"; continue; fi
+    if pick_job; then
+      run_one "$PICK"
+    else
+      fq_sleep "$POLL"
+    fi
+  done
+  if [ -n "$TOPUP_PID" ] && kill -0 "$TOPUP_PID" 2>/dev/null; then
+    fq_log "waiting for the running top-up sweep to finish before stopping"; wait "$TOPUP_PID" 2>/dev/null
+  fi
+  finalize_grader
+  fq_log "runner stopped"
+}
+
+case $MODE in
+  run) cmd_run ;;
+  status) cmd_status ;;
+  combine) cmd_combine ;;
+esac

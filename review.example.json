@@ -1,0 +1,42 @@
+{
+  "outRoot": "/path/to/foreman-out/review",
+  "defaultRepo": "/path/to/repo",
+  "template": "/path/to/briefs/review-template.md",
+  "jobTimeoutMinutes": 150,
+  "pollSeconds": 20,
+  "reviewers": [
+    {
+      "name": "claude-api",
+      "argv": ["claude-reviewer", "--brief", "{brief}", "--repo", "{repo}", "--head", "{head}", "--report", "{report}"],
+      "slots": 4,
+      "holdFile": "/path/to/state/claude-api-hold.json",
+      "holdExit": [5]
+    },
+    {
+      "name": "glm",
+      "argv": ["glm-reviewer", "--brief", "{brief}", "--repo", "{repo}", "--diff", "{diff}", "--name", "{name}", "--effort", "{effort}", "--budget", "{budget}"],
+      "effort": "max",
+      "budget": "6",
+      "slots": 1,
+      "worktree": true,
+      "holdFile": "/path/to/state/glm-hold.json",
+      "report": "stdout",
+      "reportMarker": "---",
+      "holdExit": [5],
+      "holdText": ["QUOTA"]
+    },
+    {
+      "name": "muse",
+      "argv": ["muse-reviewer", "--brief", "{brief}", "--range", "{range}", "--repo", "{repo}", "--name", "{name}", "--report", "{report}"],
+      "slots": 4,
+      "stripPathLines": true,
+      "briefNote": "How you see the code: only what is in this message. The file-reading rules above do not apply to you. Mark anything that needs code you were not shown UNVERIFIED."
+    }
+  ],
+  "routes": {
+    "S1-high": [["claude-api"], ["glm", "muse"], ["muse"]],
+    "S1": [["claude-api"], ["glm", "muse"]],
+    "S2": [["claude-api"], ["muse", "glm"]],
+    "S3": []
+  }
+}

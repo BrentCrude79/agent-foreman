@@ -1,0 +1,77 @@
+{
+  "repo": "/path/to/repo",
+  "worktrees": "/path/to/worktrees",
+  "out": "/path/to/foreman-out",
+  "master": "master",
+  "buildHost": "buildbox",
+  "buildTargets": ["./..."],
+  "excludePattern": "/tmp$|/tmp/",
+  "tags": [
+    {"name": "default", "tags": ""},
+    {"name": "lab_only", "tags": "lab_only"}
+  ],
+  "hosts": {
+    "buildbox": {
+      "runner": ["/path/to/bash", "/path/to/buildbox-runner.sh"],
+      "slots": {"heavy": 2}
+    },
+    "laptop": {
+      "runner": ["/path/to/bash", "/path/to/laptop-runner.sh"],
+      "slots": {"heavy": 1}
+    },
+    "desktop": {
+      "local": true,
+      "slots": {"gotest": 3, "node": 2}
+    },
+    "glm": {
+      "local": true,
+      "slots": {"review": 1}
+    }
+  },
+  "suites": {
+    "alpha": {"kind": "go", "packages": ["./internal/alpha/..."], "goFlags": ["-p", "2", "-count=1"], "timeout": "60m", "hosts": ["buildbox", "laptop"]},
+    "beta": {"kind": "go", "packages": ["./internal/beta/"], "goFlags": ["-count=1"], "timeout": "120m", "hosts": ["laptop", "buildbox"]},
+    "other": {"kind": "go", "packages": ["./internal/gamma/...", "./internal/delta/...", "./internal/epsilon/", "./internal/zeta/..."], "goFlags": ["-p", "2", "-count=1"], "timeout": "60m", "hosts": ["buildbox", "laptop"]},
+    "app": {
+      "kind": "node", "host": "desktop", "dir": "app", "changedPrefix": "app", "junction": "app",
+      "steps": [
+        {"name": "tsc", "cmd": ["npx", "tsc", "--noEmit"]},
+        {"name": "jest", "cmd": ["npx", "jest"], "appendChangedTests": true, "testFilePattern": "[.](test|spec)[.][jt]sx?$"}
+      ]
+    },
+    "worker": {
+      "kind": "node", "host": "desktop", "dir": "web/worker", "changedPrefix": "web/worker", "junction": "worker",
+      "steps": [{"name": "npm-test", "cmd": ["npm", "test"]}]
+    }
+  },
+  "suiteOrder": ["alpha", "beta", "other", "app", "worker"],
+  "junctions": {
+    "app": {"path": "app/node_modules", "target": "/path/to/repo/app/node_modules"},
+    "worker": {"path": "web/worker/node_modules", "target": "/path/to/repo/web/worker/node_modules"}
+  },
+  "refusePatterns": ["refusing", "copy failed", "extract failed", "empty snapshot", "bad args", "bad label", "bad dir", "missing "],
+  "maxReruns": 10,
+  "rerunCount": 5,
+  "modelHost": "host-a",
+  "repoRoot": "/path/to/repo",
+  "indexDir": "/path/to/index",
+  "benchFile": "/path/to/index/bench.md",
+  "tsModule": "/path/to/repo/node_modules/typescript/lib/typescript.js",
+  "notesRoot": "/path/to/notes",
+  "notesGlobs": ["questions/*.md", "reviews/*/notes.md"],
+  "symbolsRoots": ["internal/**", "cmd/**", "docs/notes/*.md"],
+  "symbolsDeny": ["_private", ".key", ".env", ".properties", "node_modules", "vendor", "tmp/"],
+  "denywordsPath": "/path/to/denywords.txt",
+  "denywordsDocPath": "/path/to/denywords-doc.txt",
+  "embedPort": 0,
+  "rerankPort": 0,
+  "keyFile": "/path/to/pair-key.txt",
+  "embedModel": "qwen3-embedding-0.6b",
+  "corpusName": "this codebase",
+  "embedModelFile": "Qwen3-Embedding-0.6B-Q8_0.gguf",
+  "rerankModelFile": "qwen3-reranker-0.6b-q8_0.gguf",
+  "serverExe": "/path/to/llama-server",
+  "modelRoot": "/path/to/models",
+  "skipGameCheck": false,
+  "workerTaskName": "Foreman Worker"
+}

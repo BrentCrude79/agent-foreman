@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Safety gate shim: gofmt only on relative paths inside the worktree. Exit 3 = refused.
+# No git here (git reads the .git the model can write); the gate finds the worktree from the working folder and
+# checks its .git itself.
+for v in $(compgen -e | grep '^GIT_'); do unset "$v"; done
+# Nothing of the shim's own settings comes from the environment (a model command could set it): every DRAFTS_*
+# goes, and drafts.env beside the scripts is read literally. Python, go and gofmt must be absolute paths there.
+for v in $(compgen -v | grep '^DRAFTS_'); do unset "$v"; done
+SHIM_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SHIM_ENV_HELPER="$SHIM_DIR/../drafts-env.sh"
+. "$SHIM_ENV_HELPER" 2>/dev/null || { echo "drafts shim: drafts-env.sh missing; refused" >&2; exit 3; }
+load_drafts_env_literal "$SHIM_DIR/.."
+PY=${DRAFTS_PYTHON:-}
+drafts_abs_path "$PY" && [ -x "$PY" ] || { echo "drafts shim: DRAFTS_PYTHON in drafts.env is not an absolute path to Python; refused" >&2; exit 3; }
+REAL_GOFMT=${DRAFTS_GOFMT:-}
+drafts_abs_path "$REAL_GOFMT" && [ -x "$REAL_GOFMT" ] || { echo "drafts shim: DRAFTS_GOFMT in drafts.env is not an absolute path to gofmt; refused" >&2; exit 3; }
+"$PY" -I "$SHIM_DIR/../drafts_gate.py" shim gofmt - "$@" || exit 3
+exec "$REAL_GOFMT" "$@"

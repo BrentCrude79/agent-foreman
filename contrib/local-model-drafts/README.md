@@ -1,0 +1,210 @@
+# Local-model drafts
+
+A standing pipeline that lets a small local model draft Go tests (and read logs) in throwaway git worktrees while a
+stronger model or a human stays in charge. The pipeline queues jobs, runs the model with a static safety gate in
+front of every command, grades the result, and leaves finished work for review. It never runs by itself: you start
+it, and it stops when a `STOP` file appears.
+
+These files are shipped as a copy for reference and adaptation. Read the scripts and the gate before you trust them.
+A static gate is not a sandbox (see "What a static gate cannot stop").
+
+Needs: Windows with PowerShell 5.1, Git Bash, Python 3, Go, git, and an OpenAI-compatible local model server on a
+loopback address. A remote test host (ssh, Windows) is optional.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `drafts.env.example` | Settings: copy it to `drafts.env` (not shipped, and ignored by git). The environment wins over the file, except in the shims (see "Settings"). |
+| `drafts-env.sh` | `load_drafts_env` reads `drafts.env` for the bash scripts; `load_drafts_env_literal` reads it, as typed, for the shims. |
+| `drafts_enqueue.py` | Validates one job and writes its `.job` file into `pending/`. No model involved. |
+| `drafts-queue.sh` | The runner: `run`, `combine <tag>`, `status`. Picks jobs, waits for the window, runs the model, grades, continues, tops up. |
+| `drafts-lib.sh` | Helpers the runner and tests share: gated `go`, git without hooks or fsmonitor, worktree checks, hunt checks. |
+| `drafts_gate.py` | The static gate: `check <worktree>` and `shim go\|gofmt`. Fails closed. |
+| `shim/go`, `shim/gofmt` | What the model's shell sees as `go` and `gofmt`. Each calls the gate, scrubs the environment, then runs the real tool (`DRAFTS_GO`, `DRAFTS_GOFMT`). |
+| `drafts_grade.py` | Grades a finished job: runs the gate first, then vet, the tests, coverage, forbidden-text and kind-specific rules. |
+| `remote_grade.py` | Runs the grading steps on the remote test host (`DRAFTS_REMOTE_HOST`); falls back to local when it is down. |
+| `remote-gotest/remote-gotest.sh`, `run-go.ps1`, `grade-go.ps1` | Ship a snapshot of a checkout to the remote host and run go or the grade steps there. The remote folder is `agent-foreman-build`. |
+| `gate_blocked_files.py` | Lists non-test Go files the gate already refuses, so briefs can say which files the model cannot touch. |
+| `relay-due.sh` | Lists finished results not yet passed on (`mark ID..` records them). |
+| `wait-window.ps1` | Waits until the window rule opens; `-Check` prints one JSON line and exits 0 (open) or 8 (closed). Starts nothing. |
+| `yield-guard.ps1` | Runs `DRAFTS_YIELD_HOOK` while a job runs and, when the hook says to give way, ends every process tree the job started. |
+| `drafts-server.ps1` | PowerShell helpers: settings, the window rule, game detection, model start and stop. |
+| `run-model-task.ps1` | Runs one model task in a worktree, with the shims first on `PATH` and no Claude Code setting sources. |
+| `textcall.ps1` | Carries out a Write or Edit the model returned as plain text, only inside the job's worktree (never in `.git` or `.claude`). |
+| `lists/*.txt` | The gate and grader lists (generic examples; add your own). |
+| `test-*.sh`, `test_*.py` | The tests (see "Tests"). |
+
+## Settings
+
+Copy `drafts.env.example` to `drafts.env` beside the scripts (no `drafts.env` ships; git ignores it), or, for the
+runner, point `DRAFTS_ENV` at another file. Lines are `KEY=VALUE` or `KEY="VALUE"`; `$HOME` and `~` expand; no
+command substitution.
+
+The shims, and the gate when a shim runs it (`shim` mode), read only the `drafts.env` beside the scripts, take
+the first line for each key exactly as typed, and ignore the environment, `DRAFTS_ENV` included. That is on
+purpose: a variable on the model's command line must never be able to point the gate at other lists, other
+worktree roots, another Python, another go or another git. So `DRAFTS_PYTHON`, `DRAFTS_GO`, `DRAFTS_GOFMT`,
+`DRAFTS_GIT`, the gate's three lists, `DRAFTS_WORKTREES` (or `DRAFTS_REPOS`) and `DRAFTS_GATE_LOG` (when set) must
+be absolute paths there, without `$` or `~` (a relative or unexpanded value counts as unset, and the shim refuses).
+The runner, the graders and the gate's `check` mode keep environment overrides, for tests and one-off runs.
+
+| Key | Meaning |
+|---|---|
+| `DRAFTS_HOME` | Root of `queue/`, `runs/`, `briefs/`, `state/` (default `$HOME/.agent-foreman/drafts`). The state folder (`DRAFTS_STATE` overrides it; tests use that) must be on a drive and outside the repository: the runner makes a relative one a full path against the folder it starts in, and refuses a UNC path or one inside the repository. |
+| `DRAFTS_REPOS` | `key=path` pairs; the first key is the default repository. |
+| `DRAFTS_WORKTREES` | Worktree roots the gate accepts, separated by `\|`. When empty, the roots derive from `DRAFTS_REPOS` as `<repo>/.claude/worktrees`. No roots refuses everything. |
+| `DRAFTS_PKG_ROOTS` | Top-level folders a job's package may live under, separated by `\|`. |
+| `DRAFTS_SLOW_PKGS` | Packages with slow suites: the model is told to use `-run`; grading treats them as heavy. |
+| `DRAFTS_PYTHON` | Python 3 (run with `-I`); an absolute path, as the shims require. |
+| `DRAFTS_GO`, `DRAFTS_GOFMT` | The real go and gofmt executables the shims run. The shims refuse without them. |
+| `DRAFTS_GIT` | The real git, by absolute path. The gate, `gate_blocked_files.py` and the runner run git only through it (the runner takes only a `.exe`, and never one inside the repository, also when it looks on `PATH`), the gate from the scripts' folder, never by a bare name (Windows looks for a bare name in the current folder first). The shims refuse without it; elsewhere, when unset, the first `git` in an absolute `PATH` folder is used. |
+| `DRAFTS_GATE_LOG` | The gate's log, one line per command it judged; the runner counts its lines to see that a job's commands went through the gate. Default: `gate.log` beside the scripts, for the shims and the runner alike. |
+| `DRAFTS_CLAUDE_SETTINGS` | Optional settings file for the model's Claude Code (`--settings`), by full path with a drive letter and outside the repository (the runner refuses a relative path or one inside it: Claude Code starts in the worktree, where the model could write such a file). Claude Code is handed the full path of a copy taken when the run starts, kept in the state folder and held open by the runner until the run ends, so that nothing else can change, move or delete it meanwhile. Claude Code starts with `--setting-sources=`, so no user, project or local settings file applies (a `.claude` folder in the worktree included); this file is the only one. |
+| `DRAFTS_MODEL`, `DRAFTS_MODEL_URL` | Model name and a loopback URL. |
+| `DRAFTS_MODEL_LAUNCH`, `DRAFTS_MODEL_STOP` | Commands you supply to start (exit 0 = ready) and unload the model. |
+| `DRAFTS_MODEL_KEY_FILE` | File holding the server key; never printed. |
+| `DRAFTS_MODEL_PROCESSES` | The model's own process names (not counted as a game). |
+| `DRAFTS_YIELD_HOOK` | Command checked while a job runs; exit 0 = give way and retry later. |
+| `DRAFTS_REMOTE_HOST` | ssh host of the remote test host. Empty = grade locally. |
+| `DRAFTS_REMOTE_TEST_ENV` | Optional `NAME=VALUE` set on the remote test run (capital name; value of letters, digits, `._-`). It is set before the run's go settings, which win, and may not name a `GO*` or `CGO_*` variable, `PATH`, `CC`, `CXX` or a proxy variable. |
+| `DRAFTS_QUIET_START`, `DRAFTS_QUIET_END` | Quiet hours `HH:MM`: no job starts inside, a running job ends when they begin. Empty = none. |
+| `DRAFTS_NIGHT_START`, `DRAFTS_NIGHT_END` | Night window hours reported by `wait-window.ps1 -Check`. |
+| `DRAFTS_MIN_FREE_VRAM_MB` | Free graphics memory needed before the model starts. |
+| `DRAFTS_GAME_CHECK` | `on` pauses the model when a game or a program over 3 GB of graphics memory runs. |
+| `DRAFTS_SETENV_PREFIX` | The gate allows `t.Setenv` only for names with this prefix, set to `t.TempDir()`. |
+| `DRAFTS_LIST_REFUSED_NAMES`, `_REFUSED_LITERALS`, `_ALLOWED_LITERALS`, `_FORBIDDEN_RAW`, `_REMOTE_SKIP` | The list files. A missing or unreadable list makes the gate or grader refuse. |
+
+Copy the shipped `lists/` folder somewhere of your own, name each file by its absolute path in `DRAFTS_LIST_*`, and
+add your own entries: file-name patterns the model may not touch, literals it may not write, literals that are
+allowed anyway, text that must never appear in a draft, and files the remote snapshot leaves out. The shipped
+entries are generic examples only.
+
+Other environment variables exist for tests and dry runs; the header of `drafts-queue.sh` lists them.
+
+## Jobs
+
+`drafts_enqueue.py` writes one file per job:
+
+    pending/<prio>-<open>-<yyyymmddHHMMSS>-<id>.job
+
+`prio` is 1, 2 or 3 (lower runs first). `open` is 0 for an open-area job (sorts first inside its class) or 1.
+Priority is by file name, so the queue sorts by name. The folders are `pending/`, `running/`, `done/` and `held/`.
+The file is one line of ten space-separated fields, `-` where a kind uses none:
+
+    id kind brief base turns pkg other tags files re
+
+An optional 11th field is a repository key from `DRAFTS_REPOS`; other repositories are for `logtriage` jobs only.
+Kinds: `hunt`, `cover`, `testgap`, `fixtest`, `logtriage`. A `cover` or `testgap` id must end in two digits (the
+grader derives the test file name from it) and needs `files` and `re`.
+
+Control files: `STOP` ends the runner after the current job; `PAUSED` stops new jobs from starting; `runner.lock`
+keeps two runners from running at once.
+
+## Continuations, top-up, combine
+
+A job that runs out of turns is queued again as `<root>-k<n>`, up to `CONT_MAX=2` links, so the model continues in
+its own worktree. A chain that runs out again is left for the reviewer as it stands. Only the last link of a chain
+is relayed.
+
+Top-up fills idle time. A sweep that finds no work writes a zero-yield mark (`topup.zero`: base commit and time),
+and no new sweep runs until the base branch moves or six hours pass.
+
+`drafts-queue.sh combine <tag>` makes one local commit of every accepted test in `done/` since the last combine.
+Nothing is ever pushed.
+
+## What the gate checks
+
+`drafts_gate.py` checks the command line and every file the worktree changed, before any of the model's code runs
+(its own commands, the runner's checks, the graders, fuzzing). In summary:
+
+- only `go test|vet|build|list|doc|env|version` and `gofmt`, only inside a configured worktree root; `go doc` and
+  `go env` take no absolute path, and `-coverprofile` may not name a file in `.git` or a name from the list; no
+  path part may be a Windows device name (`NUL`, `COM1`, `con.txt`, ...), start with a space, or end in a dot or
+  space;
+- a worktree whose `.git` does not point at its own folder in the repository is refused;
+- imports of `os/exec`, `syscall`, `unsafe`, `plugin`, cgo, `net/rpc`, `net/smtp`, `log/syslog`,
+  `golang.org/x/sys`, `golang.org/x/net` and `internal/syscall` are refused; `net/http` is allowed only for handler
+  tests with `httptest` recorders, never a client, server, listener or dial; `crypto/tls` `Dial`, `DialWithDialer`,
+  `Dialer`, `Listen` and `NewListener` and `net/textproto` `Dial` are refused (`tls.Config` and the other value
+  types stay allowed); `os`, `net`, `net/http`, `httptest`, `crypto/tls` and `net/textproto` may not be
+  dot-imported;
+- a package selector is read with any space, newline or comment around the dot (`os . Getenv`,
+  `t./* */Setenv`), and never inside a string or rune literal (`"no net. Skipping"` is not code);
+- `t.Setenv` only for the configured prefix, set to `t.TempDir()` or to a variable declared `x := t.TempDir()` in the
+  statement just before the call (other such Setenv calls may stand between them, one `;` or newline apart); every
+  `Setenv` in the file must be such a call. In a file that calls Setenv, `testing` must be the standard package
+  imported under its own name, `t` may only be declared as a `*testing.T`, `*testing.B` or `*testing.F` parameter
+  (never with `:=`, `var` or `const`), and no file may declare a package-level `t`;
+- file names and literals from the lists; a string literal is judged both as written and as Go decodes it (`\x`,
+  `\u`, `\U`, octal and simple escapes), and an escape the gate cannot read refuses;
+- go runs with `GOWORK=off`, `GOENV=off`, `GOFLAGS=-mod=readonly -buildvcs=false`; variables that make go run another
+  program, or steer git, are dropped; git runs by absolute path (`DRAFTS_GIT`), from the scripts' folder, with no
+  hooks and no fsmonitor.
+
+Every check fails closed: an unreadable list, an unparsable file or a missing setting is a refusal.
+
+Around the model:
+
+- Claude Code starts with `--setting-sources=` (no user, project or local settings, so a `.claude` folder the model
+  writes in its worktree changes nothing) and `--settings` only when `DRAFTS_CLAUDE_SETTINGS` names a file. This was
+  probed: with the empty value, a project's `settings.local.json` and a plugin the user had enabled were both
+  dropped; `--bare` alone drops neither.
+  `textcall.ps1` never writes into `.git` or `.claude`, through an 8.3 short name (`CLAUDE~1`) or a link, or to a
+  Windows device name (`con`, `aux.go`), and the gate
+  refuses a changed file under `.claude`.
+- The default allow rules are the go and gofmt shims only; the model searches with the Grep and Glob tools.
+  `Bash(grep *)` and `Bash(ls *)` are not in the defaults because they reach outside the worktree with no shim in
+  front of them: add them only after probing that your Claude Code version's path checks keep them inside the
+  worktree.
+- The gate relies on Claude Code refusing an allow-rule match past a variable assignment. Probed (headless, one
+  `Bash(go env *)` rule): `PATH=`, `GOCACHE=`, `HOME=` and `BASH_ENV=` before the command were refused; `GOOS=` ran,
+  because Claude Code strips its own short list of known-safe variables. The go shim unsets `GOCACHEPROG`,
+  `GOROOT`, `GOTOOLDIR`, `GOAUTH`, `GOEXPERIMENT`, `GODEBUG`, `GOOS`, `GOARCH`, the architecture-level variables
+  (`GOARM`, `GOAMD64`, `GOARM64`, `GO386`, `GOMIPS`, `GOMIPS64`, `GOPPC64`, `GORISCV64`, `GOWASM`), `GOFIPS140`,
+  `CC`, `CXX` and every `GIT_*` and `DRAFTS_*` variable, and forces `GOFLAGS`, `GOPROXY`, `GOTOOLCHAIN`,
+  `CGO_ENABLED`, `GOSUMDB`, `GOWORK`, `GOENV`, `GO111MODULE` and the HTTP proxy variables; a safe-listed variable
+  it does not name passes through. Repeat the probe after a Claude Code upgrade: a model that could set `PATH` on
+  its command could run a `go` of its own instead of the shim.
+- Next to a `t.Setenv`, `t` may only be a `*testing.T`, `*testing.B` or `*testing.F` parameter. A
+  `t testing.TB` helper is refused: a type that embeds `*testing.T` satisfies `testing.TB` with a `TempDir` of its
+  own.
+- When the yield hook says to give way, `yield-guard.ps1` ends every process tree the job's process started (not only
+  ones named `claude`), leaving only itself and the console host. Ending nothing is an error, and its marker says so.
+- The run lock is a file created and held in one step, so two runs cannot both start.
+- A malformed or half-set quiet-hours setting (one that is not `HH:MM` from 00:00 to 23:59) counts as quiet hours on
+  the PowerShell side (no job starts, a running job yields); the queue runner refuses to start with it (exit 2).
+- A draft (`dr-*`) that left changes gets the same post-run checks as the test-writing kinds: no gate line in the
+  log stops the runner, and a file the gate refuses holds the job. A draft that changed nothing has nothing to check.
+- `remote-gotest.sh` and `run-go.ps1` take only a plain relative `--dir` inside the snapshot (no `..`, no absolute
+  path), and `--rev` only as a commit or ref.
+
+### What a static gate cannot stop
+
+A static gate stops accidents and crude tricks, not a determined attack; use the sandbox ladder. The gate reads
+source text. In particular it cannot stop a test that writes files at run time, builds paths or names from data, or
+reaches a resource through code it cannot see. Known limit: `net.Interface` is allowed as a value type, and a method
+call on a value (`net.Interface{Index: 1}.Addrs()`) is not a package selector, so the gate does not see it read a
+network adapter. Likewise `reflect` can reach `t.Setenv` through a method name built at run time (`"Set" + "env"`)
+or a method chosen by index; the gate refuses only a literal that is exactly `"Setenv"`. `t.Chdir` is not ruled.
+
+The sandbox ladder, from least to most isolation: a separate low-privilege account for the runner and the model; a
+container with no network and only the worktree mounted; a VM with no network and no shared folders. Climb it as far
+as the model and its input are untrusted. The gate is a seatbelt, not a boundary.
+
+## Reviewers
+
+Grading is mechanical. The review of a draft is done by a person or another model; for example GLM or Meta Muse
+can serve as reviewers. They are examples only; nothing in the code depends on them.
+
+## Tests
+
+Run each from this folder with bash. Set `DRAFTS_PYTHON` to a working Python 3 (and `DRAFTS_GO` if go is not on
+`PATH`). They use temp folders only and never start a model, `claude` or ssh (except
+`test_remote_grade.py --live`, which runs the remote grader over ssh on purpose).
+
+    bash test-envh.sh  bash test-gate-shim.sh  bash test-rst-git.sh  bash test-fixtest-remote.sh
+    bash test-gate-bypass.sh  bash test-gate-ignored.sh  bash test-gate-note.sh
+    bash test-continue.sh  bash test-topup-zero.sh  bash test-ps-guards.sh  bash test-runner-guards.sh
+    python -I test_remote_grade.py     (add --live only with a real DRAFTS_REMOTE_HOST)
+    python -I test_drafts_grade_forbidden.py

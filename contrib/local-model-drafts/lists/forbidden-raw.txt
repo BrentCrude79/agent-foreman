@@ -1,0 +1,6 @@
+# Grader list: regex fragments matched against whole raw lines of the model's test code, comments and strings
+# included. A hit holds the job. One fragment per line; blank lines and # lines are ignored.
+# A missing, unconfigured or empty list stops the grader (no verdict is written).
+# Examples only: add the path and secret words of your own project.
+AppData
+_private

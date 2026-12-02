@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# Tests for drafts_gate.py: each known bypass is refused, and ordinary work still passes (a nested repository,
+# ignored files go compiles, a rewritten .git, import spellings, deleting go.mod or a git-control file).
+#   bash test-gate-bypass.sh [GATE]   (GATE defaults to drafts_gate.py beside this script)
+# Builds a scratch repository in a temp folder; touches nothing else; never runs go.
+# Set DRAFTS_PYTHON when python3 is not a working Python 3 on this machine.
+set -u
+T=$(cd "$(dirname "$0")" && pwd)
+GATE=${1:-$T/drafts_gate.py}
+PY=${DRAFTS_PYTHON:-python3}
+S=$(mktemp -d); trap 'rm -rf "$S"' EXIT
+pass=0; fail=0
+ok() { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
+R=$S/repo; mkdir -p "$R/internal/a/testdata/fix"
+g() { git -C "$R" -c user.name=t -c user.email=t@example.test "$@"; }
+g init -q -b master; g config core.autocrlf false
+printf 'module example.test/m\n\ngo 1.22\n' > "$R/go.mod"
+printf 'package a\n\nfunc A() int { return 1 }\n' > "$R/internal/a/a.go"
+printf 'fixture\n' > "$R/internal/a/testdata/fix/in.txt"
+printf '/.claude/\ngen/\n*.log\n' > "$R/.gitignore"
+g add -A; g commit -q -m base
+cp "$GATE" "$S/drafts_gate.py"
+export DRAFTS_ENV="$S/none.env"; : > "$DRAFTS_ENV"
+export DRAFTS_WORKTREES="$R/.claude/worktrees" DRAFTS_GATE_LOG="$S/gate.log"
+export DRAFTS_LIST_REFUSED_NAMES="$T/lists/refused-names.txt" DRAFTS_LIST_REFUSED_LITERALS="$T/lists/refused-literals.txt"
+export DRAFTS_LIST_ALLOWED_LITERALS="$T/lists/allowed-literals.txt"
+n=0
+fresh() { n=$((n + 1)); W=$R/.claude/worktrees/cc-fq-t$n; g worktree add -q -b "w/t$n" "$W" HEAD 2>/dev/null; }
+# expect NAME rc [message part]
+expect() {
+  local name=$1 want=$2 part=${3:-} out rc
+  out=$("$PY" -I "$S/drafts_gate.py" check "$W" 2>&1); rc=$?
+  [ "$rc" = "$want" ] || { bad "$name: rc=$rc want $want ($out)"; return; }
+  [ -z "$part" ] || grep -qF -- "$part" <<<"$out" || { bad "$name: message '$out' lacks '$part'"; return; }
+  ok
+}
+
+# ordinary work passes
+fresh; printf 'package a\n\nfunc B() int { return 2 }\n' > "$W/internal/a/b.go"; expect "ok new file" 0
+printf 'x\n' > "$W/run.log"; expect "ok ignored log" 0
+printf 'package fix\n\nfunc F() int { return 3 }\n' > "$W/internal/a/testdata/fix/f.go"; expect "ok clean testdata go" 0
+fresh; rm "$W/internal/a/a.go"; expect "ok deletion" 0
+
+# a: .gitignore edits, and ignored files go compiles (at any depth, any case)
+fresh; printf '*.s\n' >> "$W/.gitignore"; expect "a gitignore edit" 3 "changed file .gitignore"
+fresh; printf '*.s merge=x\n' > "$W/.gitattributes"; expect "a gitattributes" 3 "changed file .gitattributes"
+fresh; mkdir -p "$W/internal/a/gen"; printf 'TEXT x(SB),0,$0\n' > "$W/internal/a/gen/z_amd64.s"; expect "a ignored .s" 3 "ignored file internal/a/gen/z_amd64.s"
+fresh; mkdir -p "$W/gen/deep"; printf 'package deep\n' > "$W/gen/deep/x.go"; expect "a ignored deep .go" 3 "ignored file gen/deep/x.go"
+fresh; mkdir -p "$W/gen"; printf 'module x\n' > "$W/gen/go.mod"; expect "a ignored go.mod" 3 "ignored file gen/go.mod"
+fresh; mkdir -p "$W/gen"; printf 'x' > "$W/gen/r.SYSO"; expect "a ignored .SYSO" 3 "ignored file gen/r.SYSO"
+fresh; mkdir -p "$W/gen"; printf 'x\n' > "$W/gen/notes.txt"; expect "ok ignored txt" 0
+
+# b: a nested repository (a copy of the worktree's own .git) hides a folder
+fresh; mkdir -p "$W/internal/x"; cp "$W/.git" "$W/internal/x/.git"
+printf 'package x\n\nimport "os/exec"\n\nvar _ = exec.Command\n' > "$W/internal/x/x.go"; expect "b nested repo" 3 "internal/x/"
+fresh; git init -q "$W/internal/y"; printf 'package y\n' > "$W/internal/y/y.go"; expect "b nested git init" 3 "internal/y/"
+# (an empty .git folder hides nothing: git still lists the files beside it, and the gate judges them)
+fresh; mkdir -p "$W/internal/z/.git"; printf 'package z\n\nimport _ "os/exec"\n' > "$W/internal/z/z.go"; expect "empty .git folder hides nothing" 3 "internal/z/z.go"
+
+# c: testdata Go files are judged like any other
+fresh; mkdir -p "$W/internal/a/testdata/e"
+printf 'package e\n\nimport "os/exec"\n\nvar _ = exec.Command\n' > "$W/internal/a/testdata/e/e.go"; expect "c testdata os/exec" 3 "internal/a/testdata/e/e.go"
+
+# d: the worktree's .git must be the plain file git wrote
+fresh; gd=$(cat "$W/.git"); mkdir -p "$W/fk"; printf 'gitdir: ./fk\n' > "$W/.git"; expect "d relative gitdir" 3 "points somewhere else"
+fresh; printf '%s\n' "$(sed 's/cc-fq-t[0-9]*$/cc-fq-t1/' "$W/.git")" > "$W/.git"; expect "d other worktree" 3 "points somewhere else"
+fresh; printf '%s\nworktree = x\n' "$(cat "$W/.git")" > "$W/.git"; expect "d two lines" 3 "single gitdir line"
+fresh; rm "$W/.git"; mkdir "$W/.git"; expect "d .git folder" 3 "not a plain file"
+fresh; printf '%s\r\n' "$(cat "$W/.git")" > "$W/.git"; expect "ok CRLF gitdir" 0
+
+# the _private name rule ignores case
+fresh; printf 'package a\n' > "$W/internal/a/x_Private.go"; expect "case: _Private" 3 "x_Private.go"
+fresh; printf 'package a\n' > "$W/internal/a/z.S"; expect "case: .S" 3 "z.S"
+
+# every import spec the grammar allows is read
+fresh; printf 'package a\n\nimport ("fmt"; "os/exec")\n\nvar _ = fmt.Sprint\n' > "$W/internal/a/c.go"; expect "import: two specs on a line" 3 "import os/exec"
+fresh; printf 'package a\n\nimport ( _ "fmt"; x "os/exec" )\n' > "$W/internal/a/c.go"; expect "import: named specs after ;" 3 "import os/exec"
+fresh; printf 'package a\n\nimport `os/exec`\n' > "$W/internal/a/c.go"; expect "import: raw-string path" 3 "import os/exec"
+fresh; printf 'package a\n\nimport "os/\\x65xec"\n' > "$W/internal/a/c.go"; expect "import: escaped path" 3 "escape"
+fresh; printf 'package a\n\nimport "fmt"\nimport (\n\t"strings"\n\t_ "os/exec"\n)\n' > "$W/internal/a/c.go"; expect "import: second import decl" 3 "import os/exec"
+fresh; printf 'package a /* x */ ;import (/* c */"strings"; "os/exec"/* d */)\n' > "$W/internal/a/c.go"; expect "import: comments and ;" 3 "import os/exec"
+fresh; printf 'package a\n\nimport (\n\t"fmt"\n\t"strings"\n)\n\nconst src = `package m\nimport "os/exec"\n`\n\nvar _ = fmt.Sprint(strings.ToUpper(src))\n' > "$W/internal/a/c.go"; expect "ok import text inside a string" 0
+# a nested repository inside an ignored folder
+fresh; mkdir -p "$W/gen"; git init -q "$W/gen/x"; printf 'package x\n\nimport _ "os/exec"\n' > "$W/gen/x/x.go"; expect "nested: ignored nested repo" 3 "ignored file gen/x/"
+# deleting go.mod or a git-control file
+fresh; rm "$W/go.mod"; expect "delete: delete go.mod" 3 "deleting go.mod"
+fresh; rm "$W/.gitignore"; expect "delete: delete .gitignore" 3 "deleting .gitignore"
+# a go.work above the worktree
+fresh; printf 'go 1.22\n' > "$R/.claude/go.work"; expect "go.work above" 3 "go.work above"; rm -f "$R/.claude/go.work"
+
+# the old rules still hold
+fresh; printf 'package a\n\nimport _ "os/exec"\n' > "$W/internal/a/c.go"; expect "os/exec" 3
+fresh; mkdir -p "$W/internal/k"; printf 'package k\n' > "$W/internal/k/key_private.go"; expect "_private" 3
+
+# the Setenv prefix: the default APP_ allows its own names; an empty or odd prefix allows no Setenv at all
+fresh; printf 'package a\n\nimport "testing"\n\nfunc TestS(t *testing.T) { t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"
+expect "ok Setenv with the default prefix" 0
+DRAFTS_SETENV_PREFIX= expect "empty prefix refuses every Setenv" 3 "no Setenv is allowed"
+DRAFTS_SETENV_PREFIX=A expect "a prefix without its underscore refuses every Setenv" 3 "no Setenv is allowed"
+
+# ---- the release review's findings (S1-S6 and the gate's P3s); each case below was a bypass of the old gate
+# unless it is marked "ok" (still allowed) or "guard" (already refused; kept so it stays refused).
+# expect_cwd runs the check from inside the worktree with Windows' current-folder program lookup on
+# (NoDefaultCurrentDirectoryInExePath unset), so a bare "git" would find a git.exe the model built there.
+expect_cwd() {
+  local name=$1 want=$2 part=${3:-} out rc
+  out=$(cd "$W" && env -u NoDefaultCurrentDirectoryInExePath "$PY" -I "$S/drafts_gate.py" check "$W" 2>&1); rc=$?
+  [ "$rc" = "$want" ] || { bad "$name: rc=$rc want $want ($out)"; return; }
+  [ -z "$part" ] || grep -qF -- "$part" <<<"$out" || { bad "$name: message '$out' lacks '$part'"; return; }
+  ok
+}
+# expect_py NAME PYTHON-STATEMENT: the statement raises drafts_gate.Refused (the lists are loaded first)
+expect_py() {
+  local out
+  out=$("$PY" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import drafts_gate as g
+g.load_lists()
+try:
+    $2
+    print('accepted')
+except g.Refused:
+    print('refused')" "$S" 2>&1)
+  [ "$out" = "refused" ] && ok || bad "$1: $out"
+}
+# S1: a git.exe in the worktree does not stand in for git. The stand-in is Git for Windows' true.exe renamed: it
+# prints nothing and exits 0, as the empty go program `go build` could write there would.
+GITABS=$(command -v git); [ -f "$GITABS.exe" ] && GITABS=$GITABS.exe
+if [ -f /usr/bin/true.exe ]; then
+  fresh; cp /usr/bin/true.exe "$W/git.exe"
+  printf 'package a\n\nimport _ "os/exec"\n' > "$W/internal/a/e.go"; expect_cwd "S1 planted git.exe (git from PATH)" 3 "not allowed"
+  DRAFTS_GIT=$GITABS expect_cwd "S1 planted git.exe (DRAFTS_GIT)" 3 "not allowed"
+else
+  echo "note: no /usr/bin/true.exe here; the planted git.exe case runs on Windows (Git Bash) only"
+fi
+fresh; printf 'package a\n\nfunc B() int { return 2 }\n' > "$W/internal/a/b.go"
+DRAFTS_GIT=$GITABS expect "ok DRAFTS_GIT absolute" 0
+DRAFTS_GIT=git expect "S1 DRAFTS_GIT relative" 3 "absolute path"
+DRAFTS_GIT=$S/no-such-git.exe expect "S1 DRAFTS_GIT missing file" 3 "not a file"
+# S2: crypto/tls and net/textproto dial and listen on their own; their types stay allowed
+fresh; printf 'package a\n\nimport "crypto/tls"\n\nfunc D() { c, _ := tls.Dial("tcp", "example.com:443", nil); _ = c }\n' > "$W/internal/a/d.go"; expect "S2 tls.Dial" 3 "tls.Dial"
+fresh; printf 'package a\n\nimport t2 "crypto/tls"\n\nvar D = t2.Dialer{}\n' > "$W/internal/a/d.go"; expect "S2 tls.Dialer aliased" 3 "t2.Dialer"
+fresh; printf 'package a\n\nimport "crypto/tls"\n\nvar L = tls.NewListener\n' > "$W/internal/a/d.go"; expect "S2 tls.NewListener" 3 "tls.NewListener"
+fresh; printf 'package a\n\nimport "net/textproto"\n\nfunc D() { c, _ := textproto.Dial("tcp", "x:25"); _ = c }\n' > "$W/internal/a/d.go"; expect "S2 textproto.Dial" 3 "textproto.Dial"
+fresh; printf 'package a\n\nimport . "crypto/tls"\n\nvar _ = Dial\n' > "$W/internal/a/d.go"; expect "S2 dot import tls" 3 "dot import"
+fresh; printf 'package a\n\nimport . "net/textproto"\n\nvar _ = Dial\n' > "$W/internal/a/d.go"; expect "S2 dot import textproto" 3 "dot import"
+fresh; printf 'package a\n\nimport "crypto/tls"\n\nvar C = &tls.Config{MinVersion: tls.VersionTLS13}\n' > "$W/internal/a/d.go"; expect "ok tls.Config" 0
+# S3: space, comment or newline around the selector dot
+fresh; printf 'package a\n\nimport "os"\n\nfunc D() { _, _ = os .StartProcess("x", nil, nil) }\n' > "$W/internal/a/d.go"; expect "S3 space before dot" 3 "os.StartProcess"
+fresh; printf 'package a\n\nimport "os"\n\nfunc D() { _ = os/**/.Getenv("X") }\n' > "$W/internal/a/d.go"; expect "S3 comment before dot" 3 "os.Getenv"
+fresh; printf 'package a\n\nimport "os"\n\nfunc D() { _ = os.\n\tGetenv("X") }\n' > "$W/internal/a/d.go"; expect "S3 newline after dot" 3 "os.Getenv"
+fresh; printf 'package a\n\nimport "net"\n\nfunc D() { _, _ = net . Dial("tcp", "x:1") }\n' > "$W/internal/a/d.go"; expect "S3 net spaced" 3 "net.Dial"
+fresh; printf 'package a\n\nimport "net/http"\n\nvar T = &http .Transport{}\n' > "$W/internal/a/d.go"; expect "S3 http spaced" 3 "http.Transport"
+# S5: Setenv only as t.Setenv("APP_...", t.TempDir()) or through a name only ever bound to t.TempDir()
+st() { fresh; printf 'package a\n\nimport "testing"\n\n%s\n' "$1" > "$W/internal/a/s_test.go"; }
+st 'func TestS(t *testing.T) { set := t.Setenv; set("APP_X", "/srv/u") }'; expect "S5 method value" 3 "Setenv"
+st 'func f(t *testing.T, dir string) { t.Setenv("APP_X", dir) }
+
+func TestS(t *testing.T) { dir := t.TempDir(); _ = dir; f(t, "/srv/u") }'; expect "S5 parameter" 3 "must only ever be"
+st 'func TestS(t *testing.T) { dir := t.TempDir(); dir, err := "/srv/u", error(nil); _ = err; t.Setenv("APP_X", dir) }'; expect "S5 multi-assign" 3 "must only ever be"
+st 'func TestS(t *testing.T) { dir := t.TempDir(); p := &dir; *p = "/srv/u"; t.Setenv("APP_X", dir) }'; expect "S5 pointer" 3 "must only ever be"
+st 'func TestS(t *testing.T) { dir := t.TempDir(); dir += "/../../srv/u"; t.Setenv("APP_X", dir) }'; expect "S5 compound assignment" 3 "must only ever be"
+st 'func TestS(t *testing.T) {
+	if true {
+		var dir string = "/srv/u"
+		t.Setenv("APP_X", dir)
+	}
+	dir := t.TempDir()
+	_ = dir
+}'; expect "S5 typed declaration" 3 "must only ever be"
+st 'func TestS(t *testing.T) { dir := t.TempDir(); for _, dir = range []string{"/srv/u"} { t.Setenv("APP_X", dir) } }'; expect "S5 guard: range variable" 3 "must only ever be"
+st 'func TestS(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APP_X", dir)
+	_ = dir + "/x"
+	t.Setenv("APP_Y", t.TempDir())
+	other := t.TempDir()
+	t.Setenv("APP_Z", other)
+}'; expect "ok Setenv forms" 0
+# S6: literals are read token by token and judged both as written and with go's escapes decoded
+fresh; printf 'package a\n\nvar _, P = %s, "C:\\\\Temp\\\\.ssh\\\\id"\n' "'\"'" > "$W/internal/a/l.go"; expect "S6 rune shifts the view" 3 "path or name"
+fresh; printf 'package a\n\nvar P = "\\x43:\\\\Users\\\\x"\n' > "$W/internal/a/l.go"; expect "S6 hex escape drive" 3 "path or name"
+fresh; printf 'package a\n\nvar P = "App\\x44ata"\n' > "$W/internal/a/l.go"; expect "S6 hex escape AppData" 3 "path or name"
+fresh; printf 'package a\n\nvar P = "\\u002essh"\n' > "$W/internal/a/l.go"; expect "S6 unicode escape" 3 "path or name"
+fresh; printf 'package a\n\nvar P = "\\U0000002essh"\n' > "$W/internal/a/l.go"; expect "S6 long unicode escape" 3 "path or name"
+fresh; printf 'package a\n\nvar P = "\\103:/Users/x"\n' > "$W/internal/a/l.go"; expect "S6 octal escape drive" 3 "path or name"
+fresh; printf 'package a\n\nvar P = "a\\qb"\n' > "$W/internal/a/l.go"; expect "S6 unreadable escape" 3 "escape the gate cannot read"
+fresh; printf 'package a\n\nimport "fmt"\n\nvar F = fmt.Sprintf("\\\\u%%04x", 65)\nvar R = %s\nvar N = "tab\\there\\n"\n' "'\"'" > "$W/internal/a/l.go"; expect "ok escapes, format and rune" 0
+# P3: -coverprofile may not name a protected file; go doc takes no absolute path
+expect_py "P3 coverprofile .git" 'g.check_go_args(["test", "-coverprofile=.git/x"])'
+expect_py "P3 coverprofile go.mod" 'g.check_go_args(["test", "-coverprofile", "go.mod"])'
+expect_py "P3 coverprofile listed name" 'g.check_go_args(["test", "-coverprofile=c.pem"])'
+expect_py "P3 coverprofile .claude" 'g.check_go_args(["test", "-coverprofile=.claude/settings.json"])'
+expect_py "P3 go doc absolute" 'g.check_go_args(["doc", "/abs/dir"])'
+out=$("$PY" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import drafts_gate as g
+g.load_lists(); g.check_go_args(['test', '-coverprofile=c.out', './...']); g.check_go_args(['doc', 'fmt.Println']); print('ok')" "$S" 2>&1)
+[ "$out" = ok ] && ok || bad "ok coverprofile c.out and go doc fmt.Println: $out"
+# S4: Claude Code settings in the worktree (ignored here, as in a real repository) are refused, at any depth
+fresh; mkdir -p "$W/.claude"; printf '{"permissions":{"allow":["Bash"]}}\n' > "$W/.claude/settings.local.json"; expect "S4 .claude settings" 3 ".claude/settings.local.json"
+fresh; mkdir -p "$W/internal/.claude"; printf '{}\n' > "$W/internal/.claude/settings.json"; expect "S4 nested .claude" 3 "internal/.claude/settings.json"
+
+# ---- second round (a review of the fix): A1 a Setenv value must be declared `x := t.TempDir()` in the statement
+# just before the call; A2 t must be the testing package's own; A3 words inside strings are not code; A4 check mode
+# takes a relative worktree; A5 two more non-Go source extensions
+st 'func f(t *testing.T, v interface{}, dir string) { t.Setenv("APP_X", dir) }
+
+func TestS(t *testing.T) { dir := t.TempDir(); _ = dir; f(t, nil, "/srv/u") }'; expect "A1 parameter after a brace" 3 "must only ever be"
+st 'func f[T interface{ ~int }](t *testing.T, dir string) { t.Setenv("APP_X", dir) }
+
+func TestS(t *testing.T) { dir := t.TempDir(); _ = dir; f[int](t, "/srv/u") }'; expect "A1 generic constraint brace" 3 "must only ever be"
+st 'func TestA(t *testing.T) { dir := t.TempDir(); _ = dir }
+
+func TestB(t *testing.T) { var dir string = "/srv/u"; t.Setenv("APP_X", dir) }'; expect "A1 typed var" 3 "must only ever be"
+st 'func TestS(t *testing.T) { dir := t.TempDir(); (dir) = "/srv/u"; t.Setenv("APP_X", dir) }'; expect "A1 parenthesised assignment" 3 "must only ever be"
+st 'func TestS(t *testing.T) { dir := t.TempDir(); p := &(dir); *p = "/srv/u"; t.Setenv("APP_X", dir) }'; expect "A1 pointer in parentheses" 3 "must only ever be"
+st 'func TestA(t *testing.T) { dir := t.TempDir(); _ = dir }
+
+func TestB(t *testing.T) { t.Setenv("APP_X", dir) }'; printf 'package a\n\nvar dir = "/srv/u"\n' > "$W/internal/a/v.go"; expect "A1 package-level name in another file" 3 "must only ever be"
+st 'func TestS(t *testing.T) { for dir := t.TempDir(); ; t.Setenv("APP_X", dir) { dir = "/srv/u" } }'; expect "A1 for-loop post statement" 3 "must only ever be"
+st 'func TestS(t *testing.T) {
+	for
+	dir := t.TempDir(); ; t.Setenv("APP_X", dir) {
+		dir = "/srv/u"
+	}
+}'; expect "A1 for header after a newline" 3 "must only ever be"
+expect_py "A1 name list over lines" 'c = "func f() {\n\ta,\n\tdir := t.TempDir()\n\tt.Setenv(\"APP_X\", dir)"
+    if not g.bound_just_before(c, c.index("t.Setenv"), "dir"): raise g.Refused("x")'
+st 'type s struct{ dir string }
+
+func setup(t *testing.T, dir string) { _ = dir }
+
+func TestS(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APP_X", dir)
+	v := s{}
+	v.dir = dir
+	setup(t, dir)
+	t.Run("Setenv works", func(t *testing.T) {})
+}'; expect "ok A1 field, helper parameter, Setenv in a string" 0
+st 'func TestS(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APP_A", t.TempDir()); t.Setenv("APP_B", dir)
+}'; expect "ok A1 another allowed Setenv between" 0
+st 'type tt struct{ *testing.T }
+
+func (tt) TempDir() string { return "/srv/u" }
+
+func TestS(t0 *testing.T) { t := tt{t0}; t.Setenv("APP_X", t.TempDir()) }'; expect "A2 t shadowed with :=" 3 "t declared with := or var"
+st 'type tt struct{ *testing.T }
+
+func TestS(t0 *testing.T) { var t = tt{t0}; t.Setenv("APP_X", t.TempDir()) }'; expect "A2 t declared with var" 3 "t declared with := or var"
+st 'type tt struct{ *testing.T }
+
+func h(t tt) { t.Setenv("APP_X", t.TempDir()) }
+
+func TestS(t *testing.T) { h(tt{t}) }'; expect "A2 t parameter of another type" 3 "t declared as tt"
+st 'type tt struct{ *testing.T }
+
+func h(t, u tt) { t.Setenv("APP_X", t.TempDir()) }'; expect "A2 t in a grouped parameter list" 3 "t declared as tt"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nvar t = tt{}\n' > "$W/internal/a/v_test.go"; printf 'package a\n\nimport "testing"\n\nfunc h() { t.Setenv("APP_X", t.TempDir()) }\n\nfunc TestS(_ *testing.T) { h() }\n' > "$W/internal/a/s_test.go"; expect "A2 package-level t" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nimport testing "example.test/m/internal/fake"\n\nfunc h(t *testing.T) { t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "A2 another package named testing" 3 'standard "testing"'
+fresh; printf 'package a\n\nimport tst "testing"\n\nfunc h(t *tst.T) { t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "A2 testing under another name" 3 'standard "testing"'
+fresh; printf 'package a\n\nimport "net"\n\nvar IP = net.ParseIP("192.0.2.1")\n\nconst M = "no net. Skipping"\n' > "$W/internal/a/n.go"; expect "ok A3 net. inside a string" 0
+fresh; printf 'package a\n\nimport "os"\n\nvar _ = os.Args\n\nconst M = "see os. Getenv in the docs"\n' > "$W/internal/a/n.go"; expect "ok A3 os. inside a string" 0
+fresh; printf 'package a\n\nimport "os"\n\nvar _ = "x" + os. Getenv("X")\n' > "$W/internal/a/n.go"; expect "A3 guard: a selector after a string is still read" 3 "os.Getenv"
+fresh; out=$(cd "$R/.claude/worktrees" && "$PY" -I "$S/drafts_gate.py" check "${W##*/}" 2>&1); rc=$?; [ "$rc" = 0 ] && ok || bad "ok A4 relative worktree (clean): rc=$rc $out"
+printf 'package a\n\nimport _ "os/exec"\n' > "$W/internal/a/e.go"; out=$(cd "$R/.claude/worktrees" && "$PY" -I "$S/drafts_gate.py" check "${W##*/}" 2>&1); rc=$?; { [ "$rc" = 3 ] && grep -qF "os/exec" <<<"$out"; } && ok || bad "A4 relative worktree (bad file): rc=$rc $out"
+fresh; printf '#include <x.h>\n' > "$W/internal/a/z.sx"; expect "A5 .sx" 3 "z.sx"
+fresh; printf '#include <x.h>\n' > "$W/internal/a/z.hxx"; expect "A5 .hxx" 3 "z.hxx"
+# ---- third round: a path part that is a Windows device name (with or without an extension) or starts with a space
+# names no file in the worktree; and lock-ins for rules the gate already had (go flags that swap in unread source or
+# another module file, -C outside the worktree, a go.mod change, a .git that is not one plain gitdir line)
+expect_py "D1 device name" 'g.check_go_args(["test", "./internal/NUL"])'
+expect_py "D1 device name with extension" 'g.check_gofmt_args(["-l", "internal/com1.go"])'
+expect_py "D1 device name, other case" 'g.check_go_args(["vet", "./internal/Con.txt/x"])'
+expect_py "D1 leading space" 'g.check_go_args(["vet", "./internal/ a"])'
+expect_py "D1 -C a device name" 'g.check_go_args(["-C", "aux", "test", "./..."])'
+out=$("$PY" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import drafts_gate as g
+g.load_lists(); g.check_go_args(['test', './internal/console/...']); g.check_gofmt_args(['-l', 'internal/a/nul_test.go', 'internal/com10.go']); print('ok')" "$S" 2>&1)
+[ "$out" = ok ] && ok || bad "ok D1 names that only start like a device: $out"
+expect_py "guard -overlay" 'g.check_go_args(["test", "-overlay=o.json", "./..."])'
+expect_py "guard -modfile" 'g.check_go_args(["build", "-modfile", "alt.mod", "./..."])'
+expect_py "guard -C outside" 'g.check_go_args(["-C", "../other", "test", "./..."])'
+fresh; printf 'module example.test/m\n\ngo 1.22\n\nreplace example.test/x => ../evil\n' > "$W/go.mod"; expect "guard go.mod with a replace" 3 "go.mod"
+fresh; printf '\n' >> "$W/.git"; printf 'extra\n' >> "$W/.git"; expect "guard two-line .git" 3 "single gitdir line"
+fresh; v=$(tr -d '\n' < "$W/.git"); printf '%s\rx\n' "$v" > "$W/.git"; expect "guard CR inside the gitdir line" 3 "points somewhere else"
+
+# A lone CR inside a literal (go keeps it; Python's text mode made it a newline and flipped the string reading); a
+# standard import in another letter case (go builds `import x "OS/exec"` on a case-insensitive file system); two
+# stand-in t forms; reflect's MethodByName; device names with a space before the dot; 8.3 short names.
+fresh; printf 'package a\n\nimport "os"\n\nvar _ = "A\r" + "B"; var _ = os.Remove("x"); var _ = "C"\n' > "$W/internal/a/cr.go"; expect "lone CR in a literal" 3 "carriage return"
+fresh; printf 'package a\r\n\r\nimport "os"\r\n\r\nvar _ = os.Getpid\r\n\r\nconst raw = `x\r\ny`\r\n' > "$W/internal/a/crlf.go"; expect "ok CRLF line ends" 0
+fresh; printf 'package a\n\nvar _ = "a\x00b"\n' > "$W/internal/a/nul.go"; expect "NUL" 3 "NUL"
+fresh; printf 'package a\n\nvar _ = "\xff"\n' > "$W/internal/a/u8.go"; expect "not UTF-8" 3 "not UTF-8"
+fresh; printf 'package a\n\nimport x "OS/exec"\n\nvar _ = x.Command\n' > "$W/internal/a/e.go"; expect "OS/exec" 3 "lower case"
+fresh; printf 'package a\n\nimport "NET"\n\nvar _ = net.Dial\n' > "$W/internal/a/e.go"; expect "NET" 3 "lower case"
+fresh; printf 'package a\n\nimport _ "example.test/M/Internal/x"\n' > "$W/internal/a/e.go"; expect "ok upper case in a module path" 0
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc\nh(t tt) { t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "func then a newline" 3 "t declared as tt"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc TestS(t0 *testing.T) {\n\tvar u,\n\t\tt = 1, tt{t0}\n\t_ = u\n\tt.Setenv("APP_X", t.TempDir())\n}\n' > "$W/internal/a/s_test.go"; expect "var name list over lines" 3 "t declared with := or var"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nvar u,\n\tt = 1, tt{}\n' > "$W/internal/a/v_test.go"; expect "package-level name list over lines" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nimport (\n\t"reflect"\n\t"testing"\n)\n\nfunc TestS(t *testing.T) {\n\treflect.ValueOf(t).MethodByName("Setenv").Call(nil)\n}\n' > "$W/internal/a/r_test.go"; expect "MethodByName(\"Setenv\")" 3 "names a method"
+fresh; printf 'package a\n\nimport (\n\t"reflect"\n\t"testing"\n)\n\nfunc TestGone(t *testing.T) {\n\tfor _, name := range []string{"OldMethod"} {\n\t\tif _, ok := reflect.TypeOf(t).MethodByName(name); ok {\n\t\t\tt.Fatal(name)\n\t\t}\n\t}\n}\n' > "$W/internal/a/r_test.go"; expect "ok removed-code MethodByName" 0
+fresh; printf 'package a\n\nimport (\n\t"reflect"\n\t"testing"\n)\n\nfunc TestS(t *testing.T) {\n\tv := reflect.ValueOf(t)\n\tfor i := 0; i < v.NumMethod(); i++ {\n\t\tif v.Type().Method(i).Name == "Setenv" {\n\t\t\t_ = v.Method(i)\n\t\t}\n\t}\n}\n' > "$W/internal/a/r_test.go"; expect "a Setenv literal" 3 "names a method"
+expect_py "device name, space before the dot" 'g.check_go_args(["test", "./internal/nul .txt"])'
+expect_py "8.3 name in -coverprofile" 'g.check_go_args(["test", "-coverprofile", "GIT~1", "./..."])'
+# a staged rename of a protected file is judged as its deletion; a blank or comment-only line inside a var name list;
+# a non-ASCII standard path; a "Chdir" literal is not ruled
+fresh; git -C "$W" mv go.mod go.mod.bak; expect "rename of go.mod" 3 "deleting go.mod"
+fresh; git -C "$W" mv internal/a/a.go internal/a/b.go; expect "ok rename of a plain file" 0
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nvar u,\n\n\tt = 1, tt{}\n' > "$W/internal/a/v_test.go"; expect "blank line in a name list" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nvar u, // c\n\t// c\n\tt = 1, tt{}\n' > "$W/internal/a/v_test.go"; expect "comment lines in a name list" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nimport _ "o\xc5\xbf/exec"\n' > "$W/internal/a/e.go"; expect "non-ASCII standard path" 3 "ASCII lower case"
+fresh; printf 'package a\n\nconst c = "Chdir"\n' > "$W/internal/a/c.go"; expect "ok a Chdir literal" 0
+# go puts no semicolon after var, so `var` newline `(` is a block; a name list read through non-ASCII names; a
+# rename in the work tree (` R`, after intent-to-add) is judged like one in the index
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc TestS(t0 *testing.T) {\n\tvar\n\t(\n\t\tt = tt{t0}\n\t)\n\tt.Setenv("APP_X", t.TempDir())\n}\n' > "$W/internal/a/s_test.go"; expect "var then a newline then (" 3 "t declared with := or var"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nvar\n(\n\tt = tt{}\n)\n' > "$W/internal/a/v_test.go"; expect "package-level var then a newline then (" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nvar \xc3\xa9, t = 0, tt{}\n' > "$W/internal/a/v_test.go"; expect "non-ASCII name before t" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nvar (\n\tx, \xc3\xa9, t = 0, 1, tt{}\n)\n' > "$W/internal/a/v_test.go"; expect "non-ASCII name in a block" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc TestS(t0 *testing.T) {\n\tvar \xc3\xa9, t = 0, tt{t0}\n\t_ = \xc3\xa9\n\tt.Setenv("APP_X", t.TempDir())\n}\n' > "$W/internal/a/s_test.go"; expect "non-ASCII name before t in a func" 3 "t declared with := or var"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc h(t, \xc3\xa9 tt) { t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "grouped parameter before a non-ASCII name" 3 "t declared as tt"
+fresh; printf 'package a\n\nimport "testing"\n\nfunc TestS(t *testing.T) {\n\tvar \xc3\xa9 = 1\n\t_ = \xc3\xa9\n\tt.Setenv("APP_X", t.TempDir())\n}\n' > "$W/internal/a/s_test.go"; expect "ok a non-ASCII var next to Setenv" 0
+fresh; mv "$W/go.mod" "$W/go.mod.bak"; git -C "$W" add -N go.mod.bak; expect "work-tree rename of go.mod" 3 "deleting go.mod"
+# a comment holding a newline ends a var spec as a newline does; a parameter type with no space before it; a t
+# reached through a field or selector
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nvar (\n\ta int /*\n\t*/ t tt\n)\n' > "$W/internal/a/v_test.go"; expect "comment with a newline in a var block" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nconst (\n\ta = 1 /*\n\t*/ t = 2\n)\n' > "$W/internal/a/c.go"; expect "comment with a newline in a const block" 3 "package-level declaration of t"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc TestS(t0 *testing.T) {\n\tvar (\n\t\ta int /*\n\t\t*/ t = tt{t0}\n\t)\n\t_ = a\n\tt.Setenv("APP_X", t.TempDir())\n}\n' > "$W/internal/a/s_test.go"; expect "comment with a newline in a func var block" 3 "t declared with := or var"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc h(t*tt) { t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "parameter t*tt" 3 "t declared as *tt"
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc h(t,u*tt) { _ = u; t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "grouped parameter t,u*tt" 3 "t declared as *tt"
+fresh; printf 'package a\n\nimport "testing"\n\nfunc h(tb *testing.B, t *testing.T) { _ = tb; t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "ok a parameter named tb beside t" 0
+fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\ntype h struct{ t tt }\n\nfunc TestX(t0 *testing.T) { x := h{tt{t0}}; x.t.Setenv("APP_X", x.t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "field t with its own TempDir value" 3 "Setenv"
+fresh; printf 'package a\n\nimport "testing"\n\ntype h struct{ t *testing.T }\n\nfunc TestX(t *testing.T) { x := h{t}; x.\n\tt.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "Setenv on a field t" 3 "field or selector named t"
+# a := name list carried past blank and comment-only lines after a comma; a package imported as t
+st3() { fresh; printf 'package a\n\nimport "testing"\n\ntype tt struct{ *testing.T }\n\nfunc (tt) TempDir() string { return "/srv/u" }\n\nfunc TestX(t0 *testing.T) {\n\tt,%b\n\tu := tt{t0}, 1\n\t_ = u\n\tt.Setenv("APP_X", t.TempDir())\n}\n' "$1" > "$W/internal/a/s_test.go"; }
+st3 '\n\t// c'; expect ":= list over a comment-only line" 3 "t declared with := or var"
+st3 '\n'; expect ":= list over a blank line" 3 "t declared with := or var"
+st3 '/*\n\t*/'; expect ":= list over a comment holding a newline" 3 "t declared with := or var"
+fresh; printf 'package a\n\nimport "testing"\n\nfunc TestX(t *testing.T) {\n\tvar a string\n\t_ = a\n\ta,\n\n\td := t.TempDir()\n\tt.Setenv("APP_X", d)\n}\n' > "$W/internal/a/s_test.go"; expect "bound name in a list over a blank line" 3 "must only ever be"
+fresh; printf 'package a\n\nimport (\n\t"testing"\n\tt "strings"\n)\n\nvar _ = t.ToUpper\n\nfunc TestX(tb *testing.T) { t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "a package imported as t" 3 "imported as t"
+
+echo "test-gate-bypass: $pass passed, $fail failed ($GATE)"
+[ $fail -eq 0 ]

@@ -1,0 +1,12 @@
+# Remote grading list: regex fragments (joined with |, matched case-blind) for files that are never copied to the
+# remote test host. Gitignored files never leave this machine either; this list is the second guard.
+# One fragment per line; blank lines and # lines are ignored.
+# A missing or empty list stops remote grading and remote-gotest.sh (nothing ships without it).
+# Examples only.
+^docs/
+(^|/)(\.env|secrets\.txt)$
+(^|/)[^/]*_private[^/]*$
+# key, signing and binary files
+\.(key|pem|keystore|jks|exe|bak)$
+# Android packages
+\.(apk|aab)$

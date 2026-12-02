@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Per-job steps for the standing queue (drafts-queue.sh sources this file).
+# The caller sets: REPO, T (tools dir, bash path), B (briefs dir, Windows path), RUNS (run root, bash path),
+# LOGFILE, PY, DRY (0/1), GATE_LOG. In DRY mode nothing touches git, a worktree, a model or the graphics card:
+# DRAFTS_RUN replaces run-model-task.ps1, DRAFTS_GRADE replaces drafts_grade.py job (both get the real arguments).
+
+R=$(cygpath -w "$T/run-model-task.ps1" 2>/dev/null || echo "$T/run-model-task.ps1")
+
+fq_log() { echo "$(date '+%m-%d %H:%M') $*" | tee -a "$LOGFILE"; }
+
+# The model's own go and gofmt pass through the safety gate. The runner's own go runs get no module or toolchain
+# downloads, no cgo and a dead HTTP proxy. No go.work and no go settings file either, so a file planted above the
+# worktree cannot add code the gate never saw; -buildvcs=false: go build never runs git to stamp version control data.
+GATEENV=("GOFLAGS=-mod=readonly -buildvcs=false" GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=0 GOSUMDB=off GOWORK=off GOENV=off
+  HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=)
+gatedgo() { env "${GATEENV[@]}" go "$@"; }
+gatelines() { if [ -f "$GATE_LOG" ]; then wc -l < "$GATE_LOG"; else echo 0; fi; }
+
+fq_wt_path() { echo "$REPO/.claude/worktrees/cc-fq-$1"; }
+
+# Every git the runner runs has no hooks and no fsmonitor, and none runs in a model worktree until its .git is the
+# one-line file git wrote, pointing at that worktree's own folder in the repository.
+fq_git() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+fq_wt_git_ok() {  # $1 = worktree path
+  local gd want
+  { [ -f "$1/.git" ] && [ ! -L "$1/.git" ] && [ "$(wc -l < "$1/.git")" -le 1 ]; } || return 1
+  gd=$(head -n 1 "$1/.git" | sed 's/\r$//')
+  want=$(fq_git -C "$REPO" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  [ -n "$want" ] && [ "$gd" = "gitdir: $want/worktrees/${1##*/}" ]
+}
+
+fq_cleanup_wt() {  # $1 = job id
+  [ "$DRY" = 1 ] && return 0
+  fq_git -C "$REPO" worktree remove --force "$(fq_wt_path "$1")" >> "$LOGFILE" 2>&1
+  fq_git -C "$REPO" branch -D "worker/cc-fq-$1" >> "$LOGFILE" 2>&1
+  return 0
+}
+
+# Start one job (blocks until it ends). Output goes to $4 (the job's log). Returns the exit code of the run.
+# args: id brief base turns kind logfile
+fq_run_job() {
+  local id=$1 brief=$2 base=$3 turns=$4 kind=$5 out=$6
+  local WT=cc-fq-$id
+  local extra=()
+  [ "${DRAFTS_WINDOW_OVERRIDE:-0}" = 1 ] && extra+=(-WindowOverride)
+  # The text-call rescue is on for test-writing kinds; for hunts only with the flag file.
+  case $kind in
+    hunt) [ -f "$QROOT/apply-text-calls.on" ] && extra+=(-ApplyTextCalls) ;;
+    logtriage) ;;
+    *) extra+=(-ApplyTextCalls) ;;
+  esac
+  if [ -n "${DRAFTS_RUN:-}" ]; then
+    # stub: DRAFTS_RUN id brief worktree base turns kind repo  (output to the log, scripted exit code)
+    "$DRAFTS_RUN" "$id" "$brief" "$WT" "$base" "$turns" "$kind" "$REPO" > "$out" 2>&1
+    return $?
+  fi
+  [ "$DRY" = 1 ] && { echo "dry run without DRAFTS_RUN" > "$out"; return 1; }
+  # REPO_WIN: the job's repository (run_one sets it from the job's repo key).
+  powershell.exe -NoProfile -File "$R" -RepoPath "${REPO_WIN:?REPO_WIN is not set}" -BriefFile "$B\\$brief" \
+    -Worktree "$WT" -Base "$base" -MaxTurns "$turns" "${extra[@]}" > "$out" 2>&1
+}
+
+# Does the job's worktree hold changes? (the turn-limit-with-changes rule)
+fq_has_changes() {  # $1 id, $2 job log
+  if [ "$DRY" = 1 ]; then grep -a -q 'CHANGES' "$2"; return; fi
+  local W; W=$(fq_wt_path "$1")
+  # a .git that points elsewhere counts as changes, so the job goes on to the gate, which holds it
+  fq_wt_git_ok "$W" || { fq_log "$1: its worktree's .git does not point into the repository; the gate will hold it"; return 0; }
+  [ -n "$(fq_git -C "$W" status --porcelain 2>/dev/null)" ]
+}
+
+# Did the run produce a usable result? Prints a short token when yes, nothing when empty.
+# args: kind rc log
+fq_got() {
+  local kind=$1 rc=$2 log=$3
+  case $kind in
+    hunt) grep -a -m1 -E '^(\*\*|`)?(FOUND|NOTHING):' "$log" ;;
+    logtriage)
+      # no grading: the run's final text is the report; empty when the run failed or said almost nothing
+      if { [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; } && [ "$(wc -c < "$log")" -gt 200 ]; then echo report; fi ;;
+    *) [ "$rc" -eq 0 ] && echo ok ;;
+  esac
+}
+
+# Static safety-gate check of the worktree's files before any of its code runs. 0 = fine.
+fq_file_gate() {  # $1 id, $2 out file
+  [ "$DRY" = 1 ] && { [ -n "${DRAFTS_FGATE_FAIL:-}" ] && { echo "refused (stub)" > "$2"; return 1; }; echo ok > "$2"; return 0; }
+  "$PY" -I "$T/drafts_gate.py" check "$(fq_wt_path "$1")" > "$2" 2>&1
+}
+
+# Grading, started in the background by the caller (sets GRADER_PID). args: kind id pkg files re baseCover wtpath rundir
+# cover and testgap: drafts_grade.py job (one new *_f<tag><NN>_test.go file, coverage gain, 3 stable runs, mutants).
+# fixtest: the named test must pass, the package must pass, no *_test.go changed, vet and gofmt clean.
+fq_grade_cmd() {
+  local kind=$1 id=$2 pkg=$3 files=$4 re=$5 coverjson=$6 W=$7 RD=$8
+  if [ -n "${DRAFTS_GRADE:-}" ]; then "$DRAFTS_GRADE" "$RD" "$id" "$pkg" "$files" "$re" "$coverjson" "$W"; return $?; fi
+  case $kind in
+    cover|testgap)
+      "$PY" -I "$T/drafts_grade.py" job "$RD" "$id" "$pkg" "$files" "$re" "$coverjson" "$W" ;;
+    fixtest) fq_grade_fixtest "$id" "$pkg" "$re" "$W" "$RD" ;;
+  esac
+}
+
+# fixtest verdict file is <id>.grade.json-like but named .fixgrade.json so drafts_grade.py combine never reads it.
+fq_grade_fixtest() {
+  local id=$1 pkg=$2 re=$3 W=$4 RD=$5 reasons=() verdict=ACCEPT
+  local MD=$W PP="./$pkg/"
+  local changed=""
+  if fq_wt_git_ok "$W"; then
+    changed=$(fq_git -C "$W" status --porcelain --untracked-files=all | awk '{print $2}')
+    fq_git -C "$W" diff --no-ext-diff --no-textconv > "$RD/$id.patch" 2>&1
+    fq_git -C "$W" status --porcelain --untracked-files=all > "$RD/$id.status" 2>&1
+    [ -z "$changed" ] && reasons+=("no changes")
+  else
+    reasons+=("its .git does not point into the repository")
+  fi
+  if echo "$changed" | grep -q '_test\.go$'; then reasons+=("a test file changed (a fix must not touch tests)"); fi
+  if [ ${#reasons[@]} -eq 0 ]; then
+    "$PY" -I "$T/drafts_gate.py" check "$W" > "$RD/$id.gate2" 2>&1 || reasons+=("safety gate refused")
+  fi
+  if [ ${#reasons[@]} -eq 0 ]; then
+    local fmt; fmt=$(gofmt -l $(echo "$changed" | grep '\.go$' | sed "s|^|$W/|") 2>&1)
+    [ -n "$fmt" ] && reasons+=("gofmt")
+  fi
+  # After the static checks above (all local), the go steps run on the remote test host through the grader's remote
+  # runner (remote_grade.py fixtest; same files) when DRAFTS_REMOTE_HOST is set. Exit 0/10/11/12 is the remote
+  # result; anything else (host down, a setup failure, a pattern PowerShell would change, a crash) runs the same
+  # steps locally below. DRAFTS_GRADE_HOST=local forces local grading.
+  local host=local arc=0
+  if [ ${#reasons[@]} -eq 0 ] && [ -n "${DRAFTS_REMOTE_HOST:-}" ] && [ "${DRAFTS_GRADE_HOST:-remote}" != local ]; then
+    "$PY" -I "$T/remote_grade.py" fixtest "$W" "$id" "$pkg" "$re" "$RD" > "$RD/$id.remotehost" 2>&1 || arc=$?
+    case $arc in
+      0) host=remote ;;
+      10) host=remote; reasons+=("vet") ;;
+      11) host=remote; reasons+=("the named test does not pass over 3 runs") ;;
+      12) host=remote; reasons+=("the package's tests fail") ;;
+      *) host="local (remote exit $arc: $(tail -1 "$RD/$id.remotehost" | tr -cd 'A-Za-z0-9 ._:()/=-' | cut -c1-120))" ;;
+    esac
+  fi
+  if [ "$host" != remote ]; then
+    if [ ${#reasons[@]} -eq 0 ]; then gatedgo -C "$MD" vet "$PP" > "$RD/$id.vet" 2>&1 || reasons+=("vet"); fi
+    if [ ${#reasons[@]} -eq 0 ]; then
+      gatedgo -C "$MD" test -count=3 -run "$re" "$PP" > "$RD/$id.named" 2>&1 || reasons+=("the named test does not pass over 3 runs")
+    fi
+    if [ ${#reasons[@]} -eq 0 ]; then
+      gatedgo -C "$MD" test -count=1 "$PP" > "$RD/$id.pkgtest" 2>&1 || reasons+=("the package's tests fail")
+    fi
+  fi
+  [ ${#reasons[@]} -gt 0 ] && verdict=HOLD
+  printf '{"job": "%s", "pkg": "%s", "verdict": "%s", "reasons": "%s", "kind": "fixtest", "host": "%s"}\n' \
+    "$id" "$pkg" "$verdict" "$(IFS=';'; echo "${reasons[*]}")" "$host" > "$RD/$id.fixgrade.json"
+  echo "GRADE $id $verdict ${reasons[*]:-}"
+  [ "$verdict" = ACCEPT ]
+}
+
+# Verdict after grading: prints ACCEPT or HOLD. args: kind id RD
+fq_verdict() {
+  local kind=$1 id=$2 RD=$3 f
+  case $kind in fixtest) f=$RD/$id.fixgrade.json ;; *) f=$RD/$id.grade.json ;; esac
+  if [ -f "$f" ] && grep -q '"verdict": *"ACCEPT"' "$f"; then echo ACCEPT; else echo HOLD; fi
+}
+
+# Hunt checks: replay a found test on its own base and, when there is one, on the other branch.
+# args: id base pkg other tags rundir verdictline
+fq_hunt_checks() {
+  local id=$1 base=$2 pkg=$3 other=$4 re=$5 RD=$6 got=$7
+  local W; W=$(fq_wt_path "$id")
+  if [ "$DRY" = 1 ]; then { echo "== verdict"; echo "$got"; echo "== (dry run: no replay)"; } > "$RD/$id.checks"; return 0; fi
+  if ! fq_wt_git_ok "$W"; then
+    { echo "== verdict"; echo "$got"; echo "== its .git does not point into the repository: no replay"; } > "$RD/$id.checks"
+    return 0
+  fi
+  local TAGS=()
+  [ "$re" != - ] && TAGS=(-tags "$re")
+  {
+    echo "== verdict"; echo "$got"
+    echo "== status"; fq_git -C "$W" status --short
+    local f
+    for f in $(fq_git -C "$W" status --short | awk '$1=="??"||$1=="A"{print $2}' | grep '_test\.go$'); do
+      # Keep the found test: the worktree is removed after the job.
+      cp "$W/$f" "$RD/$(basename "$f")" 2>/dev/null && echo "== kept $RD/$(basename "$f")"
+      echo "== on its own base ($base): $f"; gatedgo -C "$W" test "${TAGS[@]}" "./$pkg/" -run TestHunt -count=1 -v 2>&1 | tail -25
+      [ "$other" = - ] && continue
+      local C="$REPO/.claude/worktrees/cc-fq-$id-replay"
+      fq_git -C "$REPO" worktree add --detach "$C" "$other" > /dev/null 2>&1
+      cp "$W/$f" "$C/$f"
+      echo "== on the other branch ($other)"; gatedgo -C "$C" test "${TAGS[@]}" "./$pkg/" -run TestHunt -count=1 2>&1 | tail -15
+      fq_git -C "$REPO" worktree remove --force "$C" > /dev/null 2>&1
+    done
+  } > "$RD/$id.checks" 2>&1
+}
+
+# Lower the priority of a background process (the grader), below normal, so it gives way to the user.
+# Children started after this inherit it. Never fatal.
+fq_lowprio() {  # $1 = msys pid
+  [ "$DRY" = 1 ] && return 0
+  local wp
+  wp=$(cat "/proc/$1/winpid" 2>/dev/null) || return 0
+  case $wp in ''|*[!0-9]*) return 0 ;; esac
+  powershell.exe -NoProfile -Command "try { (Get-Process -Id $wp).PriorityClass = 'BelowNormal' } catch {}" > /dev/null 2>&1
+  return 0
+}

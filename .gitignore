@@ -1,0 +1,7 @@
+*.exe
+# Your own settings and lists (copied from the examples): machine paths and private words, never committed.
+/config.json
+/review.json
+/denywords.txt
+/denywords-doc.txt
+/.foreman-index/

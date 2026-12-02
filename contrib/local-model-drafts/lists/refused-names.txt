@@ -1,0 +1,13 @@
+# Gate list: file names the model may never create or change (fnmatch patterns, matched case-blind against the
+# path and its base name). One per line; blank lines and # lines are ignored.
+# A missing or unreadable list makes the gate refuse everything (it fails closed).
+# Examples only: add the names of your own secret-bearing files.
+*_private*
+*.env
+*.pem
+*.key
+# Java/Android key and signing files (signing settings are often kept in a .properties file)
+*.jks
+*.keystore
+*.properties
+secrets.*

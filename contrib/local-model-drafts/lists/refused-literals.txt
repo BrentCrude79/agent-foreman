@@ -1,0 +1,14 @@
+# Gate list: regex fragments. A string literal in the model's Go code that matches one of them is refused
+# (matched case-blind). Built in already: drive-letter and UNC paths, and ssh folders.
+# One fragment per line; blank lines and # lines are ignored. Missing or unreadable list = the gate refuses.
+# Examples only: add the path words of your own secret and private-data locations.
+AppData
+_private
+\.pem
+\.key
+# Java/Android key and signing files
+\.jks
+keystore
+# Wrangler local secrets
+\.dev\.vars
+\.env
