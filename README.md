@@ -160,7 +160,28 @@ List every machine that may run tests or host a model. For each ask:
 - Is TypeScript in the repository? If so, set `tsModule` to the path of
   `typescript.js`, or symbols silently skips TypeScript files.
 
-### 6. Safety
+### 6. Local AI resources (suggested)
+Local models are optional; everything else works without them. Offer them,
+never install them unasked. "Suggested local AI" under "Local models" has the
+scan commands, what fits where, and how to connect each one.
+- Scan every machine from section 2 (ask before scanning a remote one): the
+  graphics card and its memory, system RAM, free disk and the OS. Tell the
+  owner what each machine could run.
+- The search pair: say which machines could host the Qwen3 0.6B embedding and
+  reranker pair, and recommend one, ideally a machine that is on whenever
+  search runs and where the pair gets in nobody's way. Set it up on a yes.
+- A larger model: for each machine with a discrete graphics card of 8 GB or
+  more, offer
+  - llama.cpp with small models, or a mixture-of-experts model up to about 35B
+    with part of its experts in system RAM; or
+  - Qwen3.8-Flash-Next, through Strata on an AMD or Intel card, or Basalt on
+    an NVIDIA Blackwell card (RTX 50 series).
+
+  Say how they differ and let the owner pick one, or none.
+- When may each card be used (hours, games, a person working at it)? The
+  answers become the draft pipeline's free-memory and game settings.
+
+### 7. Safety
 - Will a local or cheaper model write code under foreman's gate? If so, which
   sandbox rung (below), and which files must it never edit?
 
@@ -489,6 +510,70 @@ and fix or dismiss it on your own judgment. A review should never gate a merge
 by itself; treat a review as an audit.
 
 ## Local models
+
+### Suggested local AI
+
+A suggestion for the installing agent, not a requirement. The agent scans,
+proposes, and sets up only what the owner says yes to.
+
+**Scan** each machine with read-only commands (over its SSH alias for a remote
+one):
+- Windows: `nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv`
+  for NVIDIA; for AMD and Intel, the registry value
+  `HardwareInformation.qwMemorySize` under the display adapter class key
+  `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00NN`.
+  Do not trust `Win32_VideoController.AdapterRAM`: it stops at 4 GB. RAM:
+  `(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory`; disk:
+  `Get-PSDrive -PSProvider FileSystem`.
+- Linux: `lspci` for the card, then `nvidia-smi` as above, or for AMD
+  `/sys/class/drm/card*/device/mem_info_vram_total`; `free -g`; `df -h`.
+- macOS: `system_profiler SPDisplaysDataType`; `sysctl hw.memsize`; `df -h`.
+
+**What fits where:**
+- The search pair (Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B as GGUF files,
+  served by llama.cpp's `llama-server`) is under 1 GB per model at 8 bits. Any
+  machine on the list can host it: fast on a graphics card with a few GB free,
+  slower on the CPU. The bundled pair script needs a Windows model host in this
+  release (see "The search pair").
+- A discrete card with 8 GB or more can also run a larger model:
+  - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) builds for NVIDIA,
+    AMD, Intel and the CPU. Small dense models fit on the card. A
+    mixture-of-experts model up to about 35B in total (for example
+    Qwen3.6-35B-A3B) runs too when `--n-cpu-moe` keeps part of its experts in
+    system RAM, so the RAM must hold the rest.
+  - Qwen3.8-Flash-Next, a much larger mixture-of-experts model, through an
+    engine built for it. [Strata](https://github.com/Niko1221/Strata) (MIT) for
+    AMD (Radeon RX 7700 to 7900, RX 9060 and 9070, AI PRO R9700; RX 6800 and
+    6900 experimental) and Intel Arc (Linux); `strata launch` picks a model pack
+    for the machine's memory. [Basalt](https://github.com/jesdga95/basalt) (MIT,
+    a Strata fork) for NVIDIA: it needs a Blackwell card (compute capability
+    12.0, the RTX 50 series) and CUDA 13. An older NVIDIA card cannot run
+    Basalt; offer llama.cpp there, or Strata, whose hardware list includes RTX
+    20 to 40. Both serve OpenAI- and Anthropic-compatible APIs. The experts that
+    do not fit on the card live in system RAM, so pick a pack with the engine's
+    own memory guide, and check free disk first: packs run from tens of GB to
+    over a hundred.
+
+**Connect:**
+- The search pair: the config keys in "The search pair" below.
+- A larger model: the draft pipeline's `drafts.env` (`DRAFTS_MODEL`,
+  `DRAFTS_MODEL_URL`, `DRAFTS_MODEL_LAUNCH` and `DRAFTS_MODEL_STOP`,
+  `DRAFTS_MODEL_KEY_FILE`, `DRAFTS_MODEL_PROCESSES`), with the card rules
+  `DRAFTS_MIN_FREE_VRAM_MB` and `DRAFTS_GAME_CHECK` set from the interview. The
+  pipeline drives the model through Claude Code, so the server must answer the
+  Anthropic Messages API: Strata and Basalt do; for llama.cpp, check that your
+  `llama-server` build does.
+
+**Rules:**
+- Ask before installing anything, downloading a model or registering a task
+  (see "Read this first"), and check each model's license first.
+- Keep every model server on its machine's loopback address and reach it from
+  other machines through an SSH port forward, as the search pair does. Open no
+  LAN or internet port without the owner's yes.
+- On a card a person also uses (a desktop, a gaming PC), keep the free-memory
+  and game checks on.
+- Record the scan results and the owner's choices in the config notes, not in
+  your memory.
 
 ### The search pair
 
