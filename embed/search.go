@@ -168,16 +168,16 @@ type Searcher struct {
 }
 
 // sendCheck says why nothing may go to the model host for question q: there is
-// no scanner, the deny-word lists differ from the ones the index was built
-// with (a word added since would still be in the stored chunks), or the
-// question itself trips the scan. "" means it may be sent. Only a rule's name
-// is ever given, never the text that matched.
+// no scanner, the deny-word lists or scan rules differ from the ones the
+// index was built with (text they now refuse would still be in the stored
+// chunks), or the question itself trips the scan. "" means it may be sent.
+// Only a rule's name is ever given, never the text that matched.
 func (s *Searcher) sendCheck(q string) string {
 	switch {
 	case s.Scanner == nil:
 		return "no deny-word scanner: are both lists readable?"
 	case s.Index != nil && s.Index.Meta.DenyHash != s.Scanner.Hash:
-		return "the deny-word lists changed since the index was built: run search index"
+		return "the deny-word lists or the scan rules changed since the index was built: run search index"
 	}
 	if r := s.Scanner.Check(q, true); r != "" {
 		return "the question trips the " + r + " rule"

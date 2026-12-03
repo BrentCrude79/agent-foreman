@@ -138,11 +138,18 @@ func mixedSegment(m string) bool {
 	return check(len(m))
 }
 
+// RulesVersion is part of the index identity, through Scanner.Hash: bump it
+// on every change to what Check lets out, so the next build rebuilds
+// everything and search refuses an index scanned under older rules.
+// TestRulesVersionPinned fails when a rule pattern changes without a bump.
+const RulesVersion = 2
+
 // Scanner is the gate every chunk passes before it may leave this machine.
 type Scanner struct {
 	deny    []*regexp.Regexp // the common deny-word list
 	denyDoc []*regexp.Regexp // added for documents and notes
-	// Hash identifies the loaded lists (a change forces a full rebuild).
+	// Hash identifies the loaded lists and RulesVersion (a change forces a
+	// full rebuild).
 	Hash string
 }
 
@@ -205,11 +212,16 @@ func NewScanner(denyFile, denyDocFile string) (*Scanner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("deny-word list (documents) unreadable: %v", err)
 	}
+	return &Scanner{deny: a, denyDoc: b, Hash: listHash(rawA, rawB, RulesVersion)}, nil
+}
+
+func listHash(rawA, rawB []byte, rules int) string {
 	h := sha256.New()
 	h.Write(rawA)
 	h.Write([]byte{0})
 	h.Write(rawB)
-	return &Scanner{deny: a, denyDoc: b, Hash: hex.EncodeToString(h.Sum(nil))[:16]}, nil
+	fmt.Fprintf(h, "\x00rules %d", rules)
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // Check returns "" for a clean chunk or the reason name of the first rule it

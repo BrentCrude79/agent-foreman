@@ -601,9 +601,12 @@ reranker on 18182, override with `embedPort` and `rerankPort`.
   hold a double quote or end in a backslash, and the model files must be plain
   names in `models\`; anything else is refused before SSH runs.
 - Anything sent to the model host passes the secret and deny-word scan first,
-  the question you type included. Search sends nothing to the model host when
-  the deny-word lists cannot be read or differ from the ones the index was
-  built with: after changing a list, run `search index` again.
+  the question you type included. A line too long for one chunk is scanned
+  whole as well as in pieces, and all its pieces are dropped on a hit.
+  Search sends nothing to the model host when the deny-word lists cannot be
+  read, or when they or the scan rules differ from the ones the index was
+  built with: after changing a list or updating Agent Foreman, run
+  `search index` again (after a rule change it rebuilds everything).
 
 ### The draft pipeline (optional)
 

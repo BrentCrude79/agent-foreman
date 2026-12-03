@@ -517,7 +517,7 @@ func TestSearchSendsNothingWithoutMatchingListsOrForADeniedQuestion(t *testing.T
 		sc            *Scanner
 	}{
 		{"no scanner", "ferry harbour host", "no deny-word scanner", nil},
-		{"lists changed", "ferry harbour host", "lists changed since the index was built", scanner(t, "zebrafish")},
+		{"lists changed", "ferry harbour host", "scan rules changed since the index was built", scanner(t, "zebrafish")},
 		{"question denied", "ferry harbour docword", "the question trips", scanner(t)},
 		{"question secret", "ferry harbour at 203.0.113.9", "the question trips", scanner(t)},
 	}

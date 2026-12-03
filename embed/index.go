@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,31 @@ func (o *BuildOptions) logf(format string, a ...interface{}) {
 func compatible(prev *Index, sc *Scanner) bool {
 	return prev != nil && prev.Meta.Version == IndexVersion && prev.Meta.Model == Model &&
 		prev.Meta.Chunker == ChunkerVersion && prev.Meta.DenyHash == sc.Hash
+}
+
+// cutVerdicts scans each text that was cut by bytes as one piece of text, so
+// a secret that straddles a cut is not missed because each half looks clean:
+// every piece of a text that trips it is dropped. The map is keyed by piece number; uncut chunks are not in it.
+func cutVerdicts(sc *Scanner, chunks []Chunk, doc bool) map[int]string {
+	whole := map[int]*strings.Builder{}
+	title := map[int]string{}
+	for _, c := range chunks {
+		if c.piece == 0 {
+			continue
+		}
+		if whole[c.piece] == nil {
+			whole[c.piece] = &strings.Builder{}
+			title[c.piece] = c.Title
+		}
+		whole[c.piece].WriteString(c.Text)
+	}
+	bad := map[int]string{}
+	for p, b := range whole {
+		if why := sc.Check(title[p]+"\n"+b.String(), doc); why != "" {
+			bad[p] = why
+		}
+	}
+	return bad
 }
 
 func noteHash(data []byte) string {
@@ -115,7 +141,7 @@ func Build(ctx context.Context, o BuildOptions) (*Index, error) {
 	prev := o.Prev
 	if o.Full || !compatible(prev, o.Scanner) {
 		if prev != nil && !o.Full {
-			o.logf("previous index has another model, chunker or deny list: full rebuild")
+			o.logf("previous index has another model, chunker, deny list or scan rules: full rebuild")
 		}
 		prev = nil
 	}
@@ -188,8 +214,14 @@ func Build(ctx context.Context, o BuildOptions) (*Index, error) {
 			continue
 		}
 		f := &fresh{s: s, info: FileInfo{Hash: s.hash, Kind: s.kind}, start: len(flat)}
-		for _, c := range ChunkSource(s.path, s.kind, s.lang, s.data) {
-			if why := o.Scanner.Check(c.Title+"\n"+c.Text, s.kind != "code"); why != "" {
+		chunks := ChunkSource(s.path, s.kind, s.lang, s.data)
+		cutBad := cutVerdicts(o.Scanner, chunks, s.kind != "code")
+		for _, c := range chunks {
+			why := cutBad[c.piece]
+			if why == "" {
+				why = o.Scanner.Check(c.Title+"\n"+c.Text, s.kind != "code")
+			}
+			if why != "" {
 				f.drop(why)
 				continue
 			}

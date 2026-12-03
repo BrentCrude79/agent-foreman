@@ -28,6 +28,9 @@ type Chunk struct {
 	Kind  string `json:"k"` // code | doc | note
 	Title string `json:"t"`
 	Text  string `json:"x"`
+	// piece is shared by the pieces of one text that was cut by bytes (0 for
+	// an uncut chunk), so the build can scan the uncut text too. Not stored.
+	piece int
 }
 
 // unit is a run of lines that should stay together when it fits.
@@ -63,6 +66,7 @@ func firstCode(lines []string, a, b int) string {
 // oversized unit is split at a blank line near targetTokens (or any line).
 func pack(file, kind string, lines []string, units []unit) []Chunk {
 	var out []Chunk
+	cuts := 0
 	emit := func(a, b int, title string) {
 		for a < b && strings.TrimSpace(lines[a]) == "" {
 			a++
@@ -74,16 +78,21 @@ func pack(file, kind string, lines []string, units []unit) []Chunk {
 			return
 		}
 		text := joinLines(lines, a, b)
+		piece := 0
+		if len(text) > maxChunkByte {
+			cuts++
+			piece = cuts
+		}
 		for len(text) > maxChunkByte { // one very long line: cut by bytes
 			cut := maxChunkByte
 			for cut > 0 && text[cut]&0xC0 == 0x80 {
 				cut--
 			}
-			out = append(out, Chunk{File: file, Line: a + 1, End: b, Kind: kind, Title: title, Text: text[:cut]})
+			out = append(out, Chunk{File: file, Line: a + 1, End: b, Kind: kind, Title: title, Text: text[:cut], piece: piece})
 			text = text[cut:]
 		}
 		if strings.TrimSpace(text) != "" {
-			out = append(out, Chunk{File: file, Line: a + 1, End: b, Kind: kind, Title: title, Text: text})
+			out = append(out, Chunk{File: file, Line: a + 1, End: b, Kind: kind, Title: title, Text: text, piece: piece})
 		}
 	}
 	curA, curB, curTok := -1, -1, 0
