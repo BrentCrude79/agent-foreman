@@ -337,6 +337,22 @@ st3 '\n'; expect ":= list over a blank line" 3 "t declared with := or var"
 st3 '/*\n\t*/'; expect ":= list over a comment holding a newline" 3 "t declared with := or var"
 fresh; printf 'package a\n\nimport "testing"\n\nfunc TestX(t *testing.T) {\n\tvar a string\n\t_ = a\n\ta,\n\n\td := t.TempDir()\n\tt.Setenv("APP_X", d)\n}\n' > "$W/internal/a/s_test.go"; expect "bound name in a list over a blank line" 3 "must only ever be"
 fresh; printf 'package a\n\nimport (\n\t"testing"\n\tt "strings"\n)\n\nvar _ = t.ToUpper\n\nfunc TestX(tb *testing.T) { t.Setenv("APP_X", t.TempDir()) }\n' > "$W/internal/a/s_test.go"; expect "a package imported as t" 3 "imported as t"
+# Windows turns / into \, so a UNC path written with forward slashes, or with the two kinds mixed, opens a network
+# share. Refused like \\host\share. The argument is the Go expression exactly as written in the file.
+ul() { fresh; printf 'package a\n\nimport "os"\n\nvar _, _ = os.ReadFile(%s)\n' "$1" > "$W/internal/a/u.go"; }
+ul '"//host/share/x"'; expect "forward-slash UNC" 3 "path or name"
+ul '"//./C:/x"'; expect "device path //./" 3 "path or name"
+ul '"//?/C:/x"'; expect "device path //?/" 3 "path or name"
+ul '`/\host\share\x`'; expect "mixed separators, raw" 3 "path or name"
+ul '`\/host/share`'; expect "backslash then slash, raw" 3 "path or name"
+ul '"///host/share"'; expect "three slashes" 3 "path or name"
+ul '"\x2f\x2fhost/share"'; expect "hex escapes decode to //host/" 3 "path or name"
+ul '"//host:445/share"'; expect "host with a port" 3 "path or name"
+ul '"// note"'; expect "ok comment-like fixture" 0
+ul '"// see a/b"'; expect "ok comment-like fixture naming a path" 0
+ul '"//go:build lab\n"'; expect "ok build-line fixture" 0
+ul '"/\\:"'; expect "ok separator set" 0
+ul '"//"'; expect "ok two slashes alone" 0
 
 echo "test-gate-bypass: $pass passed, $fail failed ($GATE)"
 [ $fail -eq 0 ]
