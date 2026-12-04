@@ -347,12 +347,24 @@ ul '`/\host\share\x`'; expect "mixed separators, raw" 3 "path or name"
 ul '`\/host/share`'; expect "backslash then slash, raw" 3 "path or name"
 ul '"///host/share"'; expect "three slashes" 3 "path or name"
 ul '"\x2f\x2fhost/share"'; expect "hex escapes decode to //host/" 3 "path or name"
-ul '"//host:445/share"'; expect "host with a port" 3 "path or name"
+ul '"//host"'; expect "bare host (ReadDir makes it \\\\host\\*)" 3 "path or name"
+ul '"//."'; expect "bare device root" 3 "path or name"
+ul '"//evil host/share"'; expect "host holding a space" 3 "path or name"
+ul '`\??\C:\x`'; expect "NT prefix to a drive, raw" 3 "path or name"
+ul '`\??\UNC\host\share`'; expect "NT prefix to a share, raw" 3 "path or name"
+ul '"/??/C:/x"'; expect "NT prefix, forward slashes" 3 "path or name"
+ul '"\\u%04x//host/share"'; expect "UNC format strip then //host/" 3 "path or name"
+ul '"\057\057host/share"'; expect "octal escapes decode to //host/" 3 "path or name"
 ul '"// note"'; expect "ok comment-like fixture" 0
 ul '"// see a/b"'; expect "ok comment-like fixture naming a path" 0
 ul '"//go:build lab\n"'; expect "ok build-line fixture" 0
 ul '"/\\:"'; expect "ok separator set" 0
 ul '"//"'; expect "ok two slashes alone" 0
+ul '"/api/x"'; expect "ok one leading slash" 0
+ul '"a//b/c"'; expect "ok two slashes not at the start" 0
+# The host ends at a colon, so Go directive fixtures ("//go:build", "//nolint:x") pass. No Windows server name holds a
+# colon (NetBIOS and DNS names cannot), so a "host:port" form names no reachable share.
+ul '"//host:445/share"'; expect "ok colon ends the host" 0
 
 echo "test-gate-bypass: $pass passed, $fail failed ($GATE)"
 [ $fail -eq 0 ]

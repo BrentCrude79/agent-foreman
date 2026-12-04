@@ -146,9 +146,10 @@ def read_list(key):
 
 
 # the built-in part of the literal rule: a drive-letter or UNC path, or an ssh folder. Windows turns / into \, so a
-# UNC path written with forward slashes or with the two mixed (//host/share, /\host\share, //./C:/x) opens a network
-# share too; a separator must follow the host, so fixtures such as "// note" and "//go:build x" still pass.
-BAD_LITERAL_BASE = r"^[A-Za-z]:[\\/]|^\\\\|^[\\/]{2}[\\/]*[^\\/\s]+[\\/]|\.ssh"
+# UNC path written with forward slashes or with the two mixed (//host, //host/share, /\host\share, //./C:/x) opens a
+# network share too, and \??\ names an NT path. The host may hold a space but not start with one, and it ends at a
+# colon (no Windows server name holds one), so fixtures such as "// note" and "//go:build x" still pass.
+BAD_LITERAL_BASE = r"^[A-Za-z]:[\\/]|^\\\\|^[\\/]{2}[\\/]*[^\\/\s:][^\\/:]*(?:[\\/]|$)|^[\\/]\?\?[\\/]|\.ssh"
 BAD_LITERAL = None
 REFUSED_NAMES = None
 LITERAL_OK = None
