@@ -119,16 +119,23 @@ Nothing is ever pushed.
 (its own commands, the runner's checks, the graders, fuzzing). In summary:
 
 - only `go test|vet|build|list|doc|env|version` and `gofmt`, only inside a configured worktree root; `go doc` and
-  `go env` take no absolute path, and `-coverprofile` may not name a file in `.git` or a name from the list; no
+  `go env` take no absolute path; no path go or gofmt takes (a package, a file, `-C`, `-coverprofile`, each
+  `-coverpkg` pattern) may name a file in `.git` or `.claude`, `go.mod` or a name from the list; no
   path part may be a Windows device name (`NUL`, `COM1`, `con.txt`, ...), start with a space, or end in a dot or
   space;
 - a worktree whose `.git` does not point at its own folder in the repository is refused;
-- imports of `os/exec`, `syscall`, `unsafe`, `plugin`, cgo, `net/rpc`, `net/smtp`, `log/syslog`,
+- imports of `os/exec`, `syscall`, `unsafe`, `plugin`, cgo, `net/rpc`, `net/smtp`, `log/syslog`, `os/user`,
   `golang.org/x/sys`, `golang.org/x/net` and `internal/syscall` are refused; `net/http` is allowed only for handler
-  tests with `httptest` recorders, never a client, server, listener or dial; `crypto/tls` `Dial`, `DialWithDialer`,
-  `Dialer`, `Listen` and `NewListener` and `net/textproto` `Dial` are refused (`tls.Config` and the other value
-  types stay allowed); `os`, `net`, `net/http`, `httptest`, `crypto/tls` and `net/textproto` may not be
-  dot-imported;
+  tests with `httptest` recorders, never a client, server, listener, dial or `ProxyFromEnvironment`; `crypto/tls`
+  `Dial`, `DialWithDialer`, `Dialer`, `Listen` and `NewListener` and `net/textproto` `Dial` are refused
+  (`tls.Config` and the other value types stay allowed); `os.Hostname`, `os.TempDir` and the environment readers
+  are refused (`t.TempDir()` is the test's temp folder); `os`, `net`, `net/http`, `httptest`, `crypto/tls`,
+  `net/textproto`, `io/ioutil` and `path/filepath` may not be dot-imported; `reflect`'s `UnsafePointer` and
+  `UnsafeAddr` are refused;
+- file calls (`os` and `io/ioutil` calls that open, list or create a path, and `filepath`'s `Walk`, `WalkDir`, `Glob`
+  and `EvalSymlinks`): a path that starts with a literal at a root or a drive (`/x`, `\x`, `C:x`) is refused, and a
+  call that creates or writes takes only a path built from `t.TempDir()` (directly or through a name), never one that
+  starts with a literal or holds `..` in a literal; a file call used as a value (`f := os.WriteFile`) is refused;
 - a package selector is read with any space, newline or comment around the dot (`os . Getenv`,
   `t./* */Setenv`), and never inside a string or rune literal (`"no net. Skipping"` is not code);
 - `t.Setenv` only for the configured prefix, set to `t.TempDir()` or to a variable declared `x := t.TempDir()` in the
@@ -137,7 +144,8 @@ Nothing is ever pushed.
   imported under its own name, `t` may only be declared as a `*testing.T`, `*testing.B` or `*testing.F` parameter
   (never with `:=`, `var` or `const`), and no file may declare a package-level `t`;
 - file names and literals from the lists; a string literal is judged both as written and as Go decodes it (`\x`,
-  `\u`, `\U`, octal and simple escapes), and an escape the gate cannot read refuses;
+  `\u`, `\U`, octal and simple escapes), and so is each run of literals joined by `+` (`"C" + ":/x"`, which Go folds
+  into one constant); a literal that is only a drive (`"C:"`) is refused; an escape the gate cannot read refuses;
 - go runs with `GOWORK=off`, `GOENV=off`, `GOFLAGS=-mod=readonly -buildvcs=false`; variables that make go run another
   program, or steer git, are dropped; git runs by absolute path (`DRAFTS_GIT`), from the scripts' folder, with no
   hooks and no fsmonitor.
@@ -166,6 +174,9 @@ Around the model:
   `CGO_ENABLED`, `GOSUMDB`, `GOWORK`, `GOENV`, `GO111MODULE` and the HTTP proxy variables; a safe-listed variable
   it does not name passes through. Repeat the probe after a Claude Code upgrade: a model that could set `PATH` on
   its command could run a `go` of its own instead of the shim.
+- An allow rule of your own (`DRAFTS_CLAUDE_SETTINGS`) must never accept a `VAR=value` prefix before the command,
+  for example through a leading wildcard (`Bash(* go test *)`) or a variable in the pattern (`Bash(GOFLAGS=* go *)`):
+  a prefix such as `PATH=` or `BASH_ENV=` acts before the shim runs, and the shim cannot undo it.
 - Next to a `t.Setenv`, `t` may only be a `*testing.T`, `*testing.B` or `*testing.F` parameter. A
   `t testing.TB` helper is refused: a type that embeds `*testing.T` satisfies `testing.TB` with a `TempDir` of its
   own.
@@ -182,11 +193,15 @@ Around the model:
 ### What a static gate cannot stop
 
 A static gate stops accidents and crude tricks, not a determined attack; use the sandbox ladder. The gate reads
-source text. In particular it cannot stop a test that writes files at run time, builds paths or names from data, or
-reaches a resource through code it cannot see. Known limit: `net.Interface` is allowed as a value type, and a method
+source text. It refuses a file call whose path starts with a literal at a root or a drive, and a write whose path
+starts with a literal or holds `..` in a literal; it cannot stop a test that writes to, or reads from, a path
+built from data at run time (a name bound to a literal elsewhere, a function's result, a byte slice), opens a
+file through another package that takes a file name, builds other names from data, or reaches a resource through
+code it cannot see. Known limit: `net.Interface` is allowed as a value type, and a method
 call on a value (`net.Interface{Index: 1}.Addrs()`) is not a package selector, so the gate does not see it read a
-network adapter. Likewise `reflect` can reach `t.Setenv` through a method name built at run time (`"Set" + "env"`)
-or a method chosen by index; the gate refuses only a literal that is exactly `"Setenv"`. `t.Chdir` is not ruled.
+network adapter. Likewise `reflect` can reach `t.Setenv` through a method name built at run time
+(`strings.Join([]string{"Set", "env"}, "")`) or a method chosen by index; the gate refuses a literal, or a run of
+literals joined by `+`, that is exactly `"Setenv"`. `t.Chdir` is not ruled.
 
 The sandbox ladder, from least to most isolation: a separate low-privilege account for the runner and the model; a
 container with no network and only the worktree mounted; a VM with no network and no shared folders. Climb it as far

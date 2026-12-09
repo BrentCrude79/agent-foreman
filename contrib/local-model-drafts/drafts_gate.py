@@ -77,13 +77,17 @@ SETENV_PREFIX = _conf("DRAFTS_SETENV_PREFIX", "APP_")
 if not re.fullmatch(r"[A-Z][A-Z0-9]*_", SETENV_PREFIX):
     SETENV_PREFIX = ""
 
-DENY_IMPORTS = {"os/exec", "syscall", "unsafe", "plugin", "C", "runtime/cgo", "net/rpc", "net/smtp", "log/syslog"}
+# os/user reads the runner's user name, ids and home folder.
+DENY_IMPORTS = {"os/exec", "syscall", "unsafe", "plugin", "C", "runtime/cgo", "net/rpc", "net/smtp", "log/syslog",
+                "os/user"}
 DENY_PREFIXES = ("net/http", "net/rpc/", "golang.org/x/sys", "golang.org/x/net", "internal/syscall")
 # Handler tests may use net/http and httptest's recorded requests, never a client,
 # server, listener or dial (the shims' dead proxy stays). Every other net/http/* package is still refused.
+# ProxyFromEnvironment reads the proxy variables.
 HTTP_OK_IMPORTS = {"net/http", "net/http/httptest"}
 HTTP_DENY = {"Client", "DefaultClient", "DefaultTransport", "Transport", "Get", "Post", "PostForm", "Head", "Server",
-             "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS", "NewFileTransport", "NewFileTransportFS"}
+             "ListenAndServe", "ListenAndServeTLS", "Serve", "ServeTLS", "NewFileTransport", "NewFileTransportFS",
+             "ProxyFromEnvironment"}
 HTTPTEST_OK = {"NewRequest", "NewRecorder", "ResponseRecorder"}
 # crypto/tls and net/textproto open sockets themselves (the shims' dead proxy does not apply to them). Their
 # configuration, certificate and parsing types stay allowed (tls.Config, tls.Certificate, textproto.Reader);
@@ -91,7 +95,8 @@ HTTPTEST_OK = {"NewRequest", "NewRecorder", "ResponseRecorder"}
 SOCKET_DENY = {"crypto/tls": {"Dial", "DialWithDialer", "Dialer", "Listen", "NewListener"},
                "net/textproto": {"Dial"}}
 # Packages whose names the selector checks read, so a dot import (which drops the name) is refused for each.
-NO_DOT_IMPORT = {"os", "net", "net/http", "net/http/httptest", "crypto/tls", "net/textproto"}
+NO_DOT_IMPORT = {"os", "net", "net/http", "net/http/httptest", "crypto/tls", "net/textproto", "io/ioutil",
+                 "path/filepath"}
 # t.Setenv only for a name with the configured prefix (DRAFTS_SETENV_PREFIX) set to t.TempDir(), directly or through
 # a name declared `x := t.TempDir()` in the statement just before the call. Every Setenv token must start such a
 # call, so a method value (set := t.Setenv) is refused too.
@@ -118,11 +123,35 @@ NET_OK = {
     "DNSError", "OpError", "Error", "ErrClosed", "ErrWriteToConnected", "Flags", "FlagUp", "FlagBroadcast",
     "FlagLoopback", "FlagPointToPoint", "FlagMulticast", "FlagRunning", "Interface", "Buffers",
 }
+# Hostname reads the machine's name and TempDir reads TMP or TEMP (a test's own temp folder is t.TempDir(), a
+# testing method that no os selector rule reads).
 OS_DENY = {
     "StartProcess", "FindProcess", "Process", "ProcAttr", "Remove", "RemoveAll", "Rename", "Chmod", "Chown",
     "Lchown", "Chtimes", "Symlink", "Link", "Truncate", "Setenv", "Unsetenv", "Clearenv", "Getenv", "LookupEnv",
-    "Environ", "ExpandEnv", "UserHomeDir", "UserConfigDir", "UserCacheDir", "Chdir",
+    "Environ", "ExpandEnv", "UserHomeDir", "UserConfigDir", "UserCacheDir", "Chdir", "Hostname", "TempDir",
 }
+# File calls: the standard calls that open, list or create a path on the file system, each with the indexes of its
+# path arguments. (os's calls that remove, rename, link or change a file are refused outright by OS_DENY. io/fs
+# names are relative to an fs.FS value, which refuses a name that starts with a separator, so the root that matters
+# is os.DirFS's argument.) A path whose leading literal starts at a root or a drive (/x, \x, C:x, C:) names a place
+# outside the worktree. A call in WRITE_CALLS (it creates or writes) may not take a path that starts with any literal
+# (a test writes only under t.TempDir(): filepath.Join(t.TempDir(), "x") or a name bound to it) or that holds ".."
+# in a literal. A file call used as a value (f := os.WriteFile) is refused: its path would never be read.
+FILE_CALLS = {
+    "os": {"Open": (0,), "OpenFile": (0,), "Create": (0,), "ReadFile": (0,), "WriteFile": (0,), "ReadDir": (0,),
+           "Stat": (0,), "Lstat": (0,), "Readlink": (0,), "Mkdir": (0,), "MkdirAll": (0,), "MkdirTemp": (0,),
+           "CreateTemp": (0,), "DirFS": (0,), "CopyFS": (0,), "OpenRoot": (0,), "OpenInRoot": (0,)},
+    "io/ioutil": {"ReadFile": (0,), "WriteFile": (0,), "ReadDir": (0,), "TempDir": (0,), "TempFile": (0,)},
+    "path/filepath": {"Walk": (0,), "WalkDir": (0,), "Glob": (0,), "EvalSymlinks": (0,)},
+}
+# OpenFile counts as a write whatever its flags; OpenRoot's root takes writes through the returned os.Root.
+WRITE_CALLS = {
+    "os": {"OpenFile", "Create", "WriteFile", "Mkdir", "MkdirAll", "MkdirTemp", "CreateTemp", "CopyFS", "OpenRoot"},
+    "io/ioutil": {"WriteFile", "TempDir", "TempFile"},
+}
+# reflect's Value.UnsafePointer gives an unsafe.Pointer (raw memory) with no import of unsafe; UnsafeAddr gives an
+# address. Refused as identifiers in code (not inside a string or a comment).
+UNSAFE_IDENTS = re.compile(r"\bUnsafe(?:Pointer|Addr)\b")
 BAD_EXT = (".s", ".S", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".m", ".mm", ".f", ".F", ".for", ".f90",
            ".swig", ".swigcxx", ".syso", ".sx", ".hxx", ".sh", ".ps1", ".bat", ".cmd", ".exe", ".dll")
 BAD_NAMES = {"go.mod", "go.sum", "go.work", "go.work.sum"}
@@ -147,9 +176,12 @@ def read_list(key):
 
 # the built-in part of the literal rule: a drive-letter or UNC path, or an ssh folder. Windows turns / into \, so a
 # UNC path written with forward slashes or with the two mixed (//host, //host/share, /\host\share, //./C:/x) opens a
-# network share too, and \??\ names an NT path. The host may hold a space but not start with one, and it ends at a
-# colon (no Windows server name holds one), so fixtures such as "// note" and "//go:build x" still pass.
-BAD_LITERAL_BASE = r"^[A-Za-z]:[\\/]|^\\\\|^[\\/]{2}[\\/]*[^\\/\s:][^\\/:]*(?:[\\/]|$)|^[\\/]\?\?[\\/]|\.ssh"
+# network share too, and \??\ (or a bare \??) names an NT path. The host may hold a space but not start with a space
+# or a tab (only those two: another space character such as U+00A0 is refused), and it ends at a colon (no Windows
+# server name holds one), so fixtures such as "// note" and "//go:build x" still pass. A literal that is only a
+# drive ("C:") names that drive's current folder, for example as filepath.Join("C:", x).
+BAD_LITERAL_BASE = (r"^[A-Za-z]:[\\/]|^[A-Za-z]:$|^\\\\|^[\\/]{2}[\\/]*[^\\/ \t:][^\\/:]*(?:[\\/]|$)"
+                    r"|^[\\/]\?\?(?:[\\/]|$)|\.ssh")
 BAD_LITERAL = None
 REFUSED_NAMES = None
 LITERAL_OK = None
@@ -223,6 +255,11 @@ def safe_path(value, what):
         # an 8.3 short name (GIT~1) can name .git or .claude
         if re.search(r"~[0-9]", c):
             raise Refused("%s has a part that looks like a short (8.3) name: %r" % (what, value))
+    # nor a file the gate protects (go.mod, a listed name, anything in .git or .claude), for every path go or gofmt
+    # takes (a package, a file, -C, -coverprofile, -coverpkg)
+    parts = v.lower().split("/")
+    if bad_name(v) or ".git" in parts or ".claude" in parts:
+        raise Refused("%s may not name %r" % (what, value))
 
 
 def check_flags(args, bools, values, positional_ok):
@@ -242,10 +279,10 @@ def check_flags(args, bools, values, positional_ok):
                     val = args[i]
                 if name == "coverprofile":
                     safe_path(val, "-coverprofile")
-                    # nor a file the gate protects (go.mod, a listed name, anything in .git or .claude)
-                    rel = val.replace("\\", "/")
-                    if bad_name(rel) or ".git" in rel.lower().split("/"):
-                        raise Refused("-coverprofile may not name %r" % val)
+                if name == "coverpkg":
+                    # a comma-separated list of package patterns, each judged as a path
+                    for p in val.split(","):
+                        safe_path(p, "-coverpkg")
                 if name == "vet" and not re.fullmatch(r"[a-z,]+", val):
                     raise Refused("-vet=%s" % val)
             else:
@@ -607,6 +644,151 @@ def read_go_source(path, rel):
     return text
 
 
+def string_spans(code):
+    """(start, end) of every string literal in the code, read token by token as scan_code reads them."""
+    spans, i, n = [], 0, len(code)
+    while i < n:
+        c = code[i]
+        if c in "\"`'":
+            m = (STRING if c != "'" else CHAR).match(code, i)
+            if m:
+                if c != "'":
+                    spans.append((i, m.end()))
+                i = m.end()
+                continue
+        i += 1
+    return spans
+
+
+# Between two string literals of one constant: a single + with only space and parentheses around it.
+CHAIN_GAP = re.compile(r"[\s()]*\+[\s()]*")
+# Keywords that may stand right before a grouping parenthesis, and the string conversion (it keeps a constant
+# constant); any other name, or ) ] }, before a ( makes it a call's.
+GROUP_KEYWORDS = {"return", "case", "if", "for", "switch", "range", "go", "defer", "else", "select", "var", "const",
+                  "string"}
+
+
+def joined(code, blank, a, b):
+    """Whether go folds the literal ending at a and the one starting at b into one constant: only a + between them,
+    with space and grouping parentheses. A ) that closes a call's arguments ends the run (f("/") + "x" is not "//x")."""
+    if not CHAIN_GAP.fullmatch(code, a, b):
+        return False
+    for j in range(a, b):
+        if code[j] != ")":
+            continue
+        depth, k = 0, j
+        while k >= 0:
+            depth += {")": 1, "(": -1}.get(blank[k], 0)
+            if depth == 0:
+                break
+            k -= 1
+        if k < 0:
+            return False
+        before = blank[:k].rstrip()
+        word = re.search(r"\w+$", before)
+        if before[-1:] in (")", "]", "}") or (word and word.group(0) not in GROUP_KEYWORDS):
+            return False
+    return True
+
+
+def chain_at(code, blank, spans, k):
+    """The literals spans[k], spans[k+1], ... that are joined only by + (go folds them into one constant), as raw
+    texts."""
+    run = [k]
+    while run[-1] + 1 < len(spans) and joined(code, blank, spans[run[-1]][1], spans[run[-1] + 1][0]):
+        run.append(run[-1] + 1)
+    return [code[spans[j][0]:spans[j][1]] for j in run]
+
+
+def chain_value(raws):
+    """A run of literals as written (the raw texts joined) and as go decodes it."""
+    return "".join(r[1:-1] for r in raws), "".join(go_literal_value(r) for r in raws)
+
+
+def judge_literal(rel, written, decoded):
+    """The literal rule on one value, judged both as written (so nothing the rule refused before is let through)
+    and as go decodes it (an escape such as \\x43 for C must not hide a path). The allow list names literals as
+    written, exact match only."""
+    if written in LITERAL_OK:
+        return
+    for lit in (written, decoded):
+        if lit in LITERAL_OK:
+            continue
+        if lit.startswith(UNC_FORMAT_OK):
+            lit = lit[len(UNC_FORMAT_OK):]
+        if BAD_LITERAL.search(lit):
+            raise Refused("%s: path or name %r" % (rel, lit[:80]))
+
+
+def call_args(blank, i):
+    """The (start, end) of each argument of the call whose ( is at i, read with literals blanked so a comma or a
+    bracket inside a string does not count; None when the call never closes."""
+    args, depth, start, n = [], 0, i + 1, len(blank)
+    for j in range(i + 1, n):
+        c = blank[j]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                if c != ")":
+                    return None
+                if blank[start:j].strip():
+                    args.append((start, j))
+                return args
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append((start, j))
+            start = j + 1
+    return None
+
+
+# What may stand in a path argument before its first literal for that literal to lead the path: parentheses and
+# names, so the literal is the argument itself, inside parentheses, or the first argument of a call
+# (filepath.Join("/", x), string("/x"), fmt.Sprintf("/%s", x)). A + or a comma before it means something else leads.
+HEAD_PREFIX = re.compile(r"[\s()\w.]*")
+ROOTED = re.compile(r"^[\\/]|^[A-Za-z]:")
+
+
+def check_file_calls(rel, code, blank, imports):
+    """The file-call rules (FILE_CALLS): a path that starts at a root or a drive, a write whose path starts with a
+    literal or holds "..", and a file call used as a value."""
+    spans = string_spans(code)
+    for alias, imp in imports:
+        table = FILE_CALLS.get(imp)
+        if not table:
+            continue
+        name = alias or imp.rsplit("/", 1)[-1]
+        for m in re.finditer(r"\b%s\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)" % re.escape(name), blank):
+            fn = m.group(1)
+            if fn not in table:
+                continue
+            j = SPACE.match(blank, m.end()).end()
+            if j >= len(blank) or blank[j] != "(":
+                raise Refused("%s: %s.%s used as a value (a file call's path is read only where it is called)"
+                              % (rel, name, fn))
+            args = call_args(blank, j)
+            if args is None or len(args) <= max(table[fn]):
+                raise Refused("%s: a %s.%s call the gate cannot read" % (rel, name, fn))
+            write = fn in WRITE_CALLS.get(imp, ())
+            for k in table[fn]:
+                s, e = args[k]
+                inside = [sp for sp in spans if s <= sp[0] and sp[1] <= e]
+                if inside and HEAD_PREFIX.fullmatch(blank, s, inside[0][0]):
+                    head = chain_value(chain_at(code, blank, inside, 0))[1]
+                    if ROOTED.match(head):
+                        raise Refused("%s: %s.%s path %r starts at a root or a drive (outside the worktree)"
+                                      % (rel, name, fn, head[:80]))
+                    if write:
+                        raise Refused("%s: %s.%s writes to a literal path %r (a test writes only under "
+                                      "t.TempDir(), for example filepath.Join(t.TempDir(), \"x\"))"
+                                      % (rel, name, fn, head[:80]))
+                if write:
+                    for q in range(len(inside)):
+                        part = chain_value(chain_at(code, blank, inside, q))[1]
+                        if ".." in part:
+                            raise Refused("%s: %s.%s writes to a path holding .. (%r)" % (rel, name, fn, part[:80]))
+
+
 def check_go_file(path, rel):
     text = read_go_source(path, rel)
     for d in BAD_DIRECTIVES:
@@ -656,11 +838,17 @@ def check_go_file(path, rel):
         raise Refused("%s: a package-level declaration of t (it would stand in for the test's t)" % rel)
     # reflect's MethodByName reaches t.Setenv (any name and value) by name, so a literal that is exactly "Setenv" is
     # refused (MethodByName or a Method(i).Name compare); t.Run("Setenv works") and removed-code tests such as
-    # MethodByName("OldMethod") pass. A name built at run time ("Set"+"env") or a method chosen by index is a known
-    # limit (README), and t.Chdir is not ruled at all.
-    for raw in literals:
-        if go_literal_value(raw).strip() == "Setenv":
-            raise Refused("%s: the literal %s names a method the gate rules" % (rel, raw[:20]))
+    # MethodByName("OldMethod") pass. Literals joined by + ("Set" + "env") are one constant and judged joined; a name
+    # built at run time (strings.Join) or a method chosen by index is a known limit (README), and t.Chdir is not
+    # ruled at all.
+    spans = string_spans(code)
+    chains = [c for c in (chain_at(code, blank, spans, k) for k in range(len(spans))) if len(c) > 1]
+    for raws in [[raw] for raw in literals] + chains:
+        if chain_value(raws)[1].strip() == "Setenv":
+            raise Refused("%s: the literal %s names a method the gate rules" % (rel, "+".join(raws)[:20]))
+    m = UNSAFE_IDENTS.search(blank)
+    if m:
+        raise Refused("%s: %s (raw memory without an unsafe import)" % (rel, m.group(0)))
     setenv_seen = False
     for m in SETENV_WORD.finditer(blank):
         ok = SETENV_OK.match(code, max(0, m.start() - 2))
@@ -687,19 +875,11 @@ def check_go_file(path, rel):
             raise Refused("%s: t declared as %s next to a Setenv (only *testing.T, B or F)" % (rel, bad[0][:40]))
         if t_short_declared(blank) or t_var_declared(blank):
             raise Refused("%s: t declared with := or var next to a Setenv (it would stand in for the test's t)" % rel)
-    # Each literal is judged both as written (so nothing the rule refused before is let through) and as go decodes
-    # it (an escape such as \x43 for C or . for a dot must not hide a path). The allow list names literals as
-    # written, exact match only.
-    for raw in literals:
-        if raw[1:-1] in LITERAL_OK:
-            continue
-        for lit in (raw[1:-1], go_literal_value(raw)):
-            if lit in LITERAL_OK:
-                continue
-            if lit.startswith(UNC_FORMAT_OK):
-                lit = lit[len(UNC_FORMAT_OK):]
-            if BAD_LITERAL.search(lit):
-                raise Refused("%s: path or name %r" % (rel, lit[:80]))
+    # Each literal is judged both as written and as go decodes it, and so is each run of literals joined by +
+    # ("C:" + `\x`), which go folds into one constant.
+    for raws in [[raw] for raw in literals] + chains:
+        judge_literal(rel, *chain_value(raws))
+    check_file_calls(rel, code, blank, imports_of(code))
 
 
 # The gate sees the worktree through git, so git's own view must be trustworthy and complete. The worktree's .git

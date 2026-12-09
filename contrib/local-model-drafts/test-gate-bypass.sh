@@ -355,16 +355,161 @@ ul '`\??\UNC\host\share`'; expect "NT prefix to a share, raw" 3 "path or name"
 ul '"/??/C:/x"'; expect "NT prefix, forward slashes" 3 "path or name"
 ul '"\\u%04x//host/share"'; expect "UNC format strip then //host/" 3 "path or name"
 ul '"\057\057host/share"'; expect "octal escapes decode to //host/" 3 "path or name"
-ul '"// note"'; expect "ok comment-like fixture" 0
-ul '"// see a/b"'; expect "ok comment-like fixture naming a path" 0
-ul '"//go:build lab\n"'; expect "ok build-line fixture" 0
-ul '"/\\:"'; expect "ok separator set" 0
-ul '"//"'; expect "ok two slashes alone" 0
-ul '"/api/x"'; expect "ok one leading slash" 0
-ul '"a//b/c"'; expect "ok two slashes not at the start" 0
+# The fixtures below pass the literal rule anywhere in the code (uv: a plain var, no file call). As a file call's
+# path each one starts at a root, so the file-call rule (F5, further down) refuses it there.
+uv() { fresh; printf 'package a\n\nvar _ = %s\n' "$1" > "$W/internal/a/v.go"; }
+uv '"// note"'; expect "ok comment-like fixture" 0
+uv '"// see a/b"'; expect "ok comment-like fixture naming a path" 0
+uv '"//go:build lab\n"'; expect "ok build-line fixture" 0
+uv '"/\\:"'; expect "ok separator set" 0
+uv '"//"'; expect "ok two slashes alone" 0
+uv '"/api/x"'; expect "ok one leading slash" 0
+uv '"a//b/c"'; expect "ok two slashes not at the start" 0
 # The host ends at a colon, so Go directive fixtures ("//go:build", "//nolint:x") pass. No Windows server name holds a
 # colon (NetBIOS and DNS names cannot), so a "host:port" form names no reachable share.
-ul '"//host:445/share"'; expect "ok colon ends the host" 0
+uv '"//host:445/share"'; expect "ok colon ends the host" 0
+
+# ---- fix set v0.1.2 (12-09). Each case below was a bypass of the gate before it unless marked "ok" (still allowed).
+# C4 P3s (a), (c), (d), (f): a comment-like fixture with no leading space is refused (pinned); only a plain space or
+# a tab may lead a comment-like fixture (Python's \s also took U+00A0 and other space characters); a bare \?? is an
+# NT prefix; ////host, /?/x, /???/x and a mixed \??/.
+NB=$'\xc2\xa0'
+uv '"//TODO fix"'; expect "C4 P3 (a) //TODO fix refused (pinned)" 3 "path or name"
+uv "\"//${NB}host/share\""; expect "C4 P3 (c) a no-break space before the host" 3 "path or name"
+uv $'"//\tnote"'; expect "ok C4 P3 (c) a tab before a comment-like note" 0
+uv '`\??`'; expect "C4 P3 (d) a bare \\?? (raw)" 3 "path or name"
+uv '"/??"'; expect "C4 P3 (d) a bare /??" 3 "path or name"
+uv '"////host"'; expect "C4 P3 (f) four slashes" 3 "path or name"
+uv '"/?/x"'; expect "ok C4 P3 (f) /?/x" 0
+uv '"/???/x"'; expect "ok C4 P3 (f) /???/x" 0
+uv '`\??/C:/x`'; expect "C4 P3 (f) a mixed \\??/" 3 "path or name"
+# C8: a literal that is only a drive names that drive's current folder (filepath.Join("C:", x))
+fresh; printf 'package a\n\nimport (\n\t"os"\n\t"path/filepath"\n)\n\nvar _, _ = os.ReadFile(filepath.Join("C:", "/x"))\n' > "$W/internal/a/c.go"; expect "C8 a drive spec in Join" 3 "path or name"
+uv '"c:"'; expect "C8 a drive spec alone" 3 "path or name"
+fresh; printf 'package a\n\nvar a, b, c, d = "C", "ab:", "http:", "C::"\n' > "$W/internal/a/c.go"; expect "ok C8 near spellings" 0
+# S6: literals joined by + are one constant, judged joined (as written and as decoded)
+uv '"C" + ":" + "/x"'; expect "S6 a drive split over three literals" 3 "path or name"
+uv '"C" + ":" + `\secrets\config`'; expect "S6 a drive and a raw path" 3 "path or name"
+uv '"C" + (":" + "/x")'; expect "S6 parentheses inside the run" 3 "path or name"
+uv '("C") + ":/x"'; expect "S6 parentheses around a part" 3 "path or name"
+uv '"C:" /* c */ + "/x"'; expect "S6 a comment beside the +" 3 "path or name"
+uv $'"C:" +\n\t`\\x`'; expect "S6 a run over a line end" 3 "path or name"
+uv '"\x43" + ":/x"'; expect "S6 an escape in a part (decoded join)" 3 "path or name"
+uv '"App" + "Data"'; expect "S6 a listed word split" 3 "path or name"
+uv '"/" + "/host/share"'; expect "S6 a UNC path split after its first slash" 3 "path or name"
+fresh; printf 'package a\n\nimport "reflect"\n\nvar _ = reflect.ValueOf(1).MethodByName("Set" + "env")\n' > "$W/internal/a/r.go"; expect "S6 Setenv split" 3 "names a method"
+uv '"a" + "b" + "C"'; expect "ok S6 a harmless run" 0
+uv '"Set" + "ting"'; expect "ok S6 a run near Setenv" 0
+fresh; printf 'package a\n\nvar x = "q"\nvar _ = "C" + x + ":/y"\n' > "$W/internal/a/c.go"; expect "ok S6 a name between literals ends the run" 0
+# a ) that closes a call's arguments ends the run (the call's result is not its argument); grouping parentheses after
+# a keyword, and the string conversion, keep a constant
+fresh; printf 'package a\n\nimport "strings"\n\nvar u = "http://x"\nvar A = strings.TrimRight(u, "/") + "/api?t=search"\n' > "$W/internal/a/c.go"; expect "ok S6 a call's argument does not join the next literal" 0
+fresh; printf 'package a\n\nvar fs = []func(string) string{nil}\nvar A = fs[0]("/") + "/x"\n' > "$W/internal/a/c.go"; expect "ok S6 nor an indexed call's" 0
+fresh; printf 'package a\n\nvar g = func() func(string) string { return nil }\nvar A = g()("/") + "/x"\n' > "$W/internal/a/c.go"; expect "ok S6 nor a called call's result" 0
+fresh; printf 'package a\n\nfunc f(s string) bool {\n\tswitch s {\n\tcase ("/") + "/host/share":\n\t\treturn true\n\t}\n\treturn false\n}\n' > "$W/internal/a/c.go"; expect "S6 grouping after case" 3 "path or name"
+uv 'string("/") + "/evil/share"'; expect "S6 a string conversion stays constant" 3 "path or name"
+fresh; printf 'package a\n\nfunc f() string { return ("/") + "/host/share" }\n' > "$W/internal/a/c.go"; expect "S6 grouping after return" 3 "path or name"
+fresh; printf 'package a\n\nimport "fmt"\n\nvar A = fmt.Sprint((("C") + ":") + "/x")\n' > "$W/internal/a/c.go"; expect "S6 nested grouping inside a call" 3 "path or name"
+# S3: reflect's UnsafePointer and UnsafeAddr reach raw memory with no unsafe import
+fresh; printf 'package a\n\nimport "reflect"\n\nvar x int\nvar P = reflect.ValueOf(&x).UnsafePointer()\n' > "$W/internal/a/r.go"; expect "S3 UnsafePointer" 3 "UnsafePointer"
+fresh; printf 'package a\n\nimport "reflect"\n\nvar x int\nvar P = reflect.ValueOf(&x).Elem().UnsafeAddr()\n' > "$W/internal/a/r.go"; expect "S3 UnsafeAddr" 3 "UnsafeAddr"
+fresh; printf 'package a\n\n// UnsafePointer is not used here\nvar P = "UnsafePointer"\nvar NotUnsafePointer = 1\n' > "$W/internal/a/r.go"; expect "ok S3 the word in a string, a comment and a longer name" 0
+# P-34, F4, F3: the proxy variables, os/user, the host name and TMP/TEMP
+fresh; printf 'package a\n\nimport "net/http"\n\nvar P = http.ProxyFromEnvironment\n' > "$W/internal/a/h.go"; expect "P-34 http.ProxyFromEnvironment" 3 "http.ProxyFromEnvironment"
+fresh; printf 'package a\n\nimport "net/http"\n\nvar M = http.MethodGet\n' > "$W/internal/a/h.go"; expect "ok P-34 http.MethodGet" 0
+fresh; printf 'package a\n\nimport "os/user"\n\nvar _, _ = user.Current()\n' > "$W/internal/a/h.go"; expect "F4 os/user" 3 "import os/user"
+fresh; printf 'package a\n\nimport "os"\n\nvar _, _ = os.Hostname()\n' > "$W/internal/a/h.go"; expect "F3 os.Hostname" 3 "os.Hostname"
+fresh; printf 'package a\n\nimport "os"\n\nvar _ = os.TempDir()\n' > "$W/internal/a/h.go"; expect "F3 os.TempDir" 3 "os.TempDir"
+fresh; printf 'package a\n\nimport o "os"\n\nvar _ = o.TempDir()\n' > "$W/internal/a/h.go"; expect "F3 os.TempDir aliased" 3 "os.TempDir"
+fresh; printf 'package a\n\nimport (\n\t"os"\n\t"testing"\n)\n\nfunc TestX(t *testing.T) { _, _ = os.Stat(t.TempDir()) }\n\nfunc BenchmarkX(b *testing.B) { _ = b.TempDir() }\n\nfunc FuzzX(f *testing.F) { _ = f.TempDir() }\n\nfunc h(tb testing.TB) string { return tb.TempDir() }\n' > "$W/internal/a/h_test.go"; expect "ok F3 t, b, f and tb TempDir beside os" 0
+# F8/F9: every path go or gofmt takes is judged like -coverprofile (no .git, .claude, go.mod or listed name), and
+# each -coverpkg pattern is such a path
+expect_py "F9 -coverpkg outside" 'g.check_go_args(["test", "-coverpkg=../other/...", "./..."])'
+expect_py "F9 -coverpkg separate value, a drive" 'g.check_go_args(["test", "-coverpkg", "C:/x", "./..."])'
+expect_py "F9 -coverpkg second pattern" 'g.check_go_args(["test", "-coverpkg=./a/...,../b", "./..."])'
+expect_py "F9 -coverpkg .git" 'g.check_go_args(["test", "-coverpkg=.git/x", "./..."])'
+expect_py "F9 -coverpkg a later pattern naming .git" 'g.check_go_args(["test", "-coverpkg=./...,.git/x", "./..."])'
+expect_py "F8 a package in .git" 'g.check_go_args(["test", "./.git/x"])'
+expect_py "F8 a package in .claude" 'g.check_go_args(["vet", "./.claude/x"])'
+expect_py "F8 the .claude folder itself" 'g.check_go_args(["test", "./.claude"])'
+expect_py "F8 -coverprofile named .claude" 'g.check_go_args(["test", "-coverprofile=.claude", "./..."])'
+expect_py "F8 -C .git" 'g.check_go_args(["-C", ".git", "test", "./..."])'
+expect_py "F8 gofmt a listed name" 'g.check_gofmt_args(["-w", "internal/k/key_private.go"])'
+expect_py "F8 gofmt go.mod" 'g.check_gofmt_args(["-l", "go.mod"])'
+out=$("$PY" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import drafts_gate as g
+g.load_lists(); g.check_go_args(['test', '-coverpkg=./...', './...']); g.check_go_args(['test', '-coverpkg', 'example.test/m/internal/a,example.test/m/internal/b', './internal/...']); g.check_go_args(['test', '-coverpkg=all', '.']); g.check_gofmt_args(['-l', 'internal/a/a.go']); print('ok')" "$S" 2>&1)
+[ "$out" = ok ] && ok || bad "ok F9 -coverpkg patterns inside the module: $out"
+# F5 + C3: a file call's path that starts at a root or a drive (/x, \x, C:x) names a place outside the worktree. The
+# argument is the Go expression exactly as written.
+ul '"/etc/passwd"'; expect "F5 a root-relative path" 3 "starts at a root or a drive"
+ul '`\Windows\win.ini`'; expect "F5 a backslash-rooted path, raw" 3 "starts at a root or a drive"
+ul '"C:Windows\\System32\\drivers\\etc\\hosts"'; expect "C3 a drive-relative path" 3 "starts at a root or a drive"
+ul '"C:x"'; expect "C3 a drive-relative name" 3 "starts at a root or a drive"
+ul '"/" + "etc/passwd"'; expect "F5 a path joined from literals" 3 "starts at a root or a drive"
+ul '"C" + ":x"'; expect "C3 a drive joined from two literals" 3 "starts at a root or a drive"
+ul '("/etc/x")'; expect "F5 a path in parentheses" 3 "starts at a root or a drive"
+ul 'string("/etc/x")'; expect "F5 a path through a conversion" 3 "starts at a root or a drive"
+ul '"\x2fetc/passwd"'; expect "F5 a hex escape for the slash" 3 "starts at a root or a drive"
+ul '"\x61.txt"'; expect "ok F5 an escape that decodes to a plain name" 0
+ul '"/api/x"'; expect "F5 one leading slash in a file call" 3 "starts at a root or a drive"
+ul '"// 10.0.0.5/share"'; expect "F5 a space-led host in a file call (C4 P3 (b) there)" 3 "starts at a root or a drive"
+ul '"//host:445/share"'; expect "F5 a host:port form in a file call (C4 P3 (e) there)" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport (\n\t"os"\n\t"path/filepath"\n)\n\nvar n = "passwd"\nvar _, _ = os.ReadFile(filepath.Join("/", "etc", n))\n' > "$W/internal/a/f.go"; expect "F5 a rooted first part of Join" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport (\n\t"fmt"\n\t"os"\n)\n\nvar n = "x"\nvar _, _ = os.ReadFile(fmt.Sprintf("/etc/%%s", n))\n' > "$W/internal/a/f.go"; expect "F5 a rooted format" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport (\n\t"fmt"\n\t"os"\n)\n\nvar _, _ = os.ReadFile((fmt.Sprint)("/etc/x"))\n' > "$W/internal/a/f.go"; expect "F5 a call through a parenthesised name" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport o "os"\n\nvar _, _ = o.ReadFile("/etc/x")\n' > "$W/internal/a/f.go"; expect "F5 os under another name" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport "os"\n\nvar _, _ = os .\n\tReadFile ("/etc/x")\n' > "$W/internal/a/f.go"; expect "F5 space and a line end around the selector" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport "os"\n\nvar r = os.ReadFile\n' > "$W/internal/a/f.go"; expect "F5 a file call used as a value" 3 "used as a value"
+fresh; printf 'package a\n\nimport "io/ioutil"\n\nvar w = ioutil.WriteFile\n' > "$W/internal/a/f.go"; expect "W a write call used as a value" 3 "used as a value"
+fresh; printf 'package a\n\nimport "os"\n\nvar _, _ = os.ReadFile("x"\n' > "$W/internal/a/f.go"; expect "F5 a call with no end" 3 "cannot read"
+fresh; printf 'package a\n\nimport "os"\n\nvar _, _ = os.ReadFile()\n' > "$W/internal/a/f.go"; expect "F5 a call with no path" 3 "cannot read"
+fresh; printf 'package a\n\nimport . "io/ioutil"\n\nvar _, _ = ReadFile("/etc/x")\n' > "$W/internal/a/f.go"; expect "F5 dot import of io/ioutil" 3 "dot import"
+fresh; printf 'package a\n\nimport . "path/filepath"\n\nvar _, _ = Glob("/x/*")\n' > "$W/internal/a/f.go"; expect "F5 dot import of path/filepath" 3 "dot import"
+fresh; printf 'package a\n\nimport (\n\t"os"\n\t"path/filepath"\n\t"strings"\n)\n\nvar dir, p = "d", "/q"\nvar _, _ = os.ReadFile("testdata/x.json")\nvar _, _ = os.ReadFile(filepath.Join("testdata", "x"))\nvar _, _ = os.ReadFile(dir + "/x")\nvar _, _ = os.ReadFile(filepath.Join(dir, "/x"))\nvar _, _ = os.ReadFile(strings.TrimPrefix(p, "/"))\nvar _, _ = os.ReadFile("../testdata/x")\nvar _, _ = os.Stat(dir)\n' > "$W/internal/a/f.go"; expect "ok F5 relative reads and paths led by a name" 0
+fresh; printf 'package a\n\nimport "net/http/httptest"\n\nvar R = httptest.NewRequest("GET", "/api/x", nil)\n' > "$W/internal/a/f.go"; expect "ok F5 a request path is not a file call" 0
+fresh; printf 'package a\n\nimport (\n\t"io/fs"\n\t"os"\n\t"testing"\n)\n\nfunc TestF(t *testing.T) { _, _ = fs.ReadFile(os.DirFS(t.TempDir()), "/x") }\n' > "$W/internal/a/f_test.go"; expect "ok F5 an io/fs name is relative to its FS (deliberate)" 0
+fresh; printf 'package a\n\nimport "os"\n\nvar _ = os.Getpid\n' > "$W/internal/a/f.go"; expect "ok F5 a value that is not a file call" 0
+# Every file call in the table: a rooted path is refused; a plain relative literal is refused only for the calls that
+# create or write (marked :w)
+fc() { fresh; printf 'package a\n\nimport "%s"\n\nvar _ = func() { %s(%s, nil) }\n' "$1" "$2" "$3" > "$W/internal/a/fc.go"; }
+for c in os.Open os.OpenFile:w os.Create:w os.ReadFile os.WriteFile:w os.ReadDir os.Stat os.Lstat os.Readlink \
+  os.Mkdir:w os.MkdirAll:w os.MkdirTemp:w os.CreateTemp:w os.DirFS os.CopyFS:w os.OpenRoot:w os.OpenInRoot \
+  ioutil.ReadFile ioutil.WriteFile:w ioutil.ReadDir ioutil.TempDir:w ioutil.TempFile:w \
+  filepath.Walk filepath.WalkDir filepath.Glob filepath.EvalSymlinks; do
+  f=${c%:w}; imp=${f%%.*}; [ "$imp" = ioutil ] && imp=io/ioutil; [ "$imp" = filepath ] && imp=path/filepath
+  fc "$imp" "$f" '"/x"'; expect "F5 $f with a rooted path" 3 "starts at a root or a drive"
+  fc "$imp" "$f" '"x"'
+  if [ "$c" != "$f" ]; then expect "W $f with a literal path" 3 "writes to a literal path"; else expect "ok $f reads a relative literal" 0; fi
+done
+# FM-GATE-WRITES-1204: a call that creates or writes takes only a path built from t.TempDir() (directly or through a
+# name), never one that starts with a literal or holds ".." in a literal
+wt() { fresh; printf 'package a\n\nimport (\n\t"fmt"\n\t"io/ioutil"\n\t"os"\n\t"path/filepath"\n\t"testing"\n)\n\nvar _, _, _ = fmt.Sprint, ioutil.ReadAll, filepath.Base\n\nfunc TestW(t *testing.T) {\n\tdir := t.TempDir()\n\t_ = dir\n\t%s\n}\n' "$1" > "$W/internal/a/w_test.go"; }
+wt '_ = os.WriteFile("x.txt", nil, 0o644)'; expect "W a plain relative literal" 3 "writes to a literal path"
+wt '_ = os.WriteFile("../../x", nil, 0o644)'; expect "W ../../x" 3 "writes to a literal path"
+wt '_ = os.WriteFile("/scratch/x", nil, 0o644)'; expect "W a root-relative literal" 3 "starts at a root or a drive"
+wt '_ = os.WriteFile(filepath.Join(t.TempDir(), "..", "x"), nil, 0o644)'; expect "W .. inside a Join with t.TempDir()" 3 "holding .."
+wt '_ = os.WriteFile(filepath.Join(dir, "a", "../x"), nil, 0o644)'; expect "W .. in a later part" 3 "holding .."
+wt '_ = os.WriteFile(dir+"/../x", nil, 0o644)'; expect "W .. after a name" 3 "holding .."
+wt '_ = os.MkdirAll(filepath.Join(dir, "\x2e\x2e", "x"), 0o755)'; expect "W .. by hex escapes" 3 "holding .."
+wt '_ = os.MkdirAll(filepath.Join(dir, "." + ".", "x"), 0o755)'; expect "W .. joined from two literals" 3 "holding .."
+wt '_ = os.MkdirAll("testdata/out", 0o755)'; expect "W MkdirAll into testdata" 3 "writes to a literal path"
+wt '_, _ = os.Create(filepath.Join("testdata", "golden"))'; expect "W a Join led by a literal" 3 "writes to a literal path"
+wt '_ = os.WriteFile(fmt.Sprintf("%s/x", dir), nil, 0o644)'; expect "W a format leads the path (strict: use filepath.Join)" 3 "writes to a literal path"
+wt '_, _ = os.MkdirTemp("", "x")'; expect "W MkdirTemp in the system temp folder (strict)" 3 "writes to a literal path"
+wt '_ = ioutil.WriteFile("../x", nil, 0o644)'; expect "W ioutil.WriteFile" 3 "writes to a literal path"
+wt '_, _ = os.OpenFile("x", os.O_RDONLY, 0)'; expect "W OpenFile counts as a write whatever its flags" 3 "writes to a literal path"
+wt '_ = os.WriteFile(filepath.Join(t.TempDir(), "x"), nil, 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "x"), nil, 0o644)
+	_ = os.WriteFile(dir+"/x.txt", nil, 0o644)
+	_ = os.MkdirAll(filepath.Join(dir, "a", "b.c"), 0o755)
+	p := filepath.Join(dir, "y")
+	_ = os.WriteFile(p, nil, 0o644)
+	f, _ := os.CreateTemp(dir, "x-*")
+	_ = f
+	_, _ = os.MkdirTemp(dir, "d-*")
+	_, _ = os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o644)
+	_ = os.WriteFile(t.TempDir()+"/z", nil, 0o644)
+	_, _ = os.ReadFile(filepath.Join("..", "testdata", "x"))'; expect "ok W paths built from t.TempDir(), directly or through a name" 0
 
 echo "test-gate-bypass: $pass passed, $fail failed ($GATE)"
 [ $fail -eq 0 ]

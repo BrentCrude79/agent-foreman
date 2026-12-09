@@ -119,6 +119,11 @@ for bad in "a. " "a/.. " "./a." "a /b" "...."; do
   t '! sh_go "$W1" test "$bad" | grep -q RAN-go' "a path part Windows trims passed: '$bad'"
 done
 t '! sh_go "$W1" -C "a. " test . | grep -q RAN-go' "a -C folder Windows trims passed"
+# every -coverpkg pattern and every package path is judged like -coverprofile (fix set v0.1.2, F8/F9)
+t '! sh_go "$W1" test -coverpkg=../x ./... | grep -q RAN-go' "-coverpkg outside the worktree passed"
+t '! sh_go "$W1" test -coverpkg=./...,.git/x ./... | grep -q RAN-go' "a second -coverpkg pattern naming .git passed"
+t '! sh_go "$W1" test ./.claude/x | grep -q RAN-go' "a package path in .claude passed"
+t 'sh_go "$W1" test -coverpkg=./... ./... | grep -q RAN-go' "-coverpkg=./... refused: $(sh_go "$W1" test -coverpkg=./... ./...)"
 # outside the worktrees, and the worktrees folder itself
 t '! sh_go "$S" test ./... | grep -q RAN-go' "go ran outside the worktrees"
 t '! sh_go "$WT" version | grep -q RAN-go' "go ran in the worktrees folder itself"
