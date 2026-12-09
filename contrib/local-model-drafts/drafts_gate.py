@@ -703,20 +703,23 @@ SOFT_MAX = 12
 
 def brackets(blank):
     """One pass over the code (literals blanked): each ( and ) mapped to its partner, and the set of ( that hold a
-    comma at their own level (a call with more than one argument)."""
+    comma at their own level (a call with more than one argument). None when the brackets do not balance (a closer
+    that does not match the open bracket, or a bracket left open): Go would not compile the file, and the readers
+    below would see runs and calls that are not there, so the gate refuses it (fix pass 2, P3-3)."""
     partner, comma, stack = {}, set(), []
     opener = {")": "(", "]": "[", "}": "{"}
     for i, c in enumerate(blank):
         if c in "([{":
             stack.append(i)
         elif c in opener:
-            if stack and blank[stack[-1]] == opener[c]:
-                j = stack.pop()
-                if c == ")":
-                    partner[i], partner[j] = j, i
+            if not stack or blank[stack[-1]] != opener[c]:
+                return None
+            j = stack.pop()
+            if c == ")":
+                partner[i], partner[j] = j, i
         elif c == "," and stack and blank[stack[-1]] == "(":
             comma.add(stack[-1])
-    return partner, comma
+    return None if stack else (partner, comma)
 
 
 def paren_kind(blank, k, comma):
@@ -843,6 +846,10 @@ HEAD_NEXT = re.compile(r"[\s()]*[,+][\s()\w.]*")
 ROOTED = re.compile(r"^[\\/]|^[A-Za-z]:")
 # A ".." part of a path (fix pass 1, P2-3), with either separator; a part of dots and spaces counts too (Windows
 # drops trailing dots and spaces from a name, so ".. " is "..").
+# A path part made of dots only at the end of a value ("x/.", ".") or at its start ("./x", ".."): a call next to it
+# could complete a ".." part (fix pass 2).
+DOTS_LAST = re.compile(r"(?:^|[\\/])\.+$")
+DOTS_FIRST = re.compile(r"^\.+(?:[\\/]|$)")
 DOTDOT = re.compile(r"(?:^|(?<=[\\/]))\.\.[. ]*(?=[\\/]|$)")
 # Go ends a statement at a line end after a name (fix pass 1, P1-1): os.ReadFile, a newline, then ( is a value and a
 # parenthesised expression, not a call. Comments are gone by now (one holding a newline reads as a newline).
@@ -896,6 +903,45 @@ def braced(blank, s, e, starts):
     return out
 
 
+def suffix_values(segs):
+    """The decoded values a run (segments of raw texts) may end with: each reading that ends at its last segment."""
+    return [chain_value(sum(segs[j:], []))[1] for j in range(len(segs))]
+
+
+def prefix_values(segs):
+    """The decoded values a run may start with: each reading that starts at its first segment."""
+    return [chain_value(sum(segs[:j + 1], []))[1] for j in range(len(segs))]
+
+
+def lead_runs(blank, runs, s):
+    """The runs that lead a path argument starting at s: the first run when only grouping, names and selectors stand
+    before it (HEAD_PREFIX), then each next run while every run before it folds to "" (HEAD_NEXT)."""
+    out, pos, prefix = [], s, HEAD_PREFIX
+    for start, end, segs in runs:
+        if not prefix.fullmatch(blank, pos, start):
+            break
+        out.append((start, end, segs))
+        if chain_value(sum(segs, []))[1]:
+            break
+        pos, prefix = end, HEAD_NEXT
+    return out
+
+
+def fold_risk(left, leads, right):
+    """Why a call or a conversion between the run left and the run right (segments of raw texts) of a path could
+    change the path's verdict if the gate could fold it, or "" when it cannot (fix pass 2, owner 12-09: the gate does
+    not chase paths built by expressions; it refuses only where folding matters). The call's value is unknown, so:
+    after a leading run that may end as "" or one letter, it could complete a root ("" + f() + "x") or a drive
+    ("C" + f() + "/x"); beside a path part made of dots only, it could complete a ".." part ("." + f() + "./x").
+    Elsewhere ("testdata/" + t.Name() + ".golden") it cannot."""
+    lefts = suffix_values(left)
+    if leads and any(len(v) < 2 and (not v or (v.isascii() and v.isalpha())) for v in lefts):
+        return "a leading part that could become a root or a drive"
+    if any(DOTS_LAST.search(v) for v in lefts) or any(DOTS_FIRST.match(v) for v in prefix_values(right)):
+        return "a part of dots that could become .."
+    return ""
+
+
 def call_between(blank, a, b):
     """Whether the gap [a, b) between two literals is a + run with a call or a conversion in it: the middle is
     operands joined by + (names, selectors, index and call brackets) and holds a ( at its own level. A ) that closes
@@ -939,7 +985,8 @@ def most_dotdots(segs):
 def check_path_arg(rel, what, code, blank, br, spans, where, s, e, write):
     """The rules on one path argument [s, e) of a file call. The gate reads only string literals there, so it refuses
     a rune literal, a number passed to a local name (a conversion), a call or conversion between the literals of a
-    + run, and a sliced literal; a literal inside a function or composite literal may be the path itself. Then: a
+    + run where folding it could change the verdict (fold_risk), and a sliced literal; a literal inside a function or
+    composite literal may be the path itself. Then: a
     write not led by a literal; a lead value not at a root or a drive; no literal that is only a drive; a write with
     no ".."; and no more ".." parts than the file's folder is deep below the worktree root (go test runs in the
     package folder)."""
@@ -954,11 +1001,16 @@ def check_path_arg(rel, what, code, blank, br, spans, where, s, e, write):
             raise Refused("%s: a number converted or passed to %s in a %s path (the gate reads only string literals "
                           "there)" % (rel, m.group(0)[:-1].strip(), what))
     runs = runs_in(code, spans, where, s, e)
+    lead = lead_runs(blank, runs, s)
+    lead_ends = {end for start, end, segs in lead}
+    ends, begins = {end: segs for start, end, segs in runs}, {start: segs for start, end, segs in runs}
     i = bisect.bisect_left(spans, (s,))
     while i + 1 < len(spans) and spans[i + 1][0] < e:
         if where[i][0] != where[i + 1][0] and call_between(blank, spans[i][1], spans[i + 1][0]):
-            raise Refused("%s: a call or a conversion between the literals of a + run in a %s path (the gate cannot "
-                          "fold it)" % (rel, what))
+            why = fold_risk(ends[spans[i][1]], spans[i][1] in lead_ends, begins[spans[i + 1][0]])
+            if why:
+                raise Refused("%s: a call or a conversion between the literals of a + run in a %s path, beside %s "
+                              "(the gate cannot fold it)" % (rel, what, why))
         i += 1
     inner = braced(blank, s, e, [r[0] for r in runs])
     for start, end, segs in runs:
@@ -970,18 +1022,11 @@ def check_path_arg(rel, what, code, blank, br, spans, where, s, e, write):
                 if ROOTED.match(v):
                     raise Refused("%s: %s path %r starts at a root or a drive (inside a function or composite "
                                   "literal)" % (rel, what, v[:80]))
-    pos, lead = s, HEAD_PREFIX
-    for start, end, segs in runs:
-        if not lead.fullmatch(blank, pos, start):
-            break
-        heads = [chain_value(r)[1] for r in readings(segs)[:len(segs)]]
-        for head in heads:
+    for start, end, segs in lead:
+        for head in prefix_values(segs):
             if ROOTED.match(head):
                 raise Refused("%s: %s path %r starts at a root or a drive (outside the worktree)"
                               % (rel, what, head[:80]))
-        if heads[-1]:
-            break
-        pos, lead = end, HEAD_NEXT
     if runs and write and HEAD_PREFIX.fullmatch(blank, s, runs[0][0]):
         raise Refused("%s: %s writes to a literal path %r (a test writes only under t.TempDir(), for example "
                       "filepath.Join(t.TempDir(), \"x\"))" % (rel, what, chain_value(sum(runs[0][2], []))[1][:80]))
@@ -1121,6 +1166,9 @@ def check_go_file(path, rel):
     # flag that writes a file (flag.Set("test.cpuprofile", p) in TestMain) is refused.
     spans = string_spans(code)
     br = brackets(blank)
+    if br is None:
+        raise Refused("%s: the gate cannot read this file (its brackets do not balance outside strings and comments)"
+                      % rel)
     runs = literal_runs(code, blank, br, spans)
     joins = []
     for run in runs:

@@ -142,14 +142,19 @@ Nothing is ever pushed.
   so is a root or a drive inside a function or composite literal in the path (`func() string { return "/x" }()`,
   `[]string{"/x"}[0]`); a path may not climb above the worktree root through `..` parts (no more than the file's
   folder is deep, since `go test` runs in the package folder); the gate reads only string literals in a path, so a
-  rune literal, a number converted to a string (`string(58)`), a call or a conversion between the literals of a `+`
-  run, and a sliced literal (`"x/etc"[1:]`) are refused there; a call that creates or writes takes only a path built
+  rune literal, a number converted to a string (`string(58)`) and a sliced literal (`"x/etc"[1:]`) are refused
+  there, and so is a call or a conversion between the literals of a `+` run where folding it could change the
+  verdict: after a leading part that may be empty or one letter (`"" + f() + "x"` and `"C" + f() + "/x"` could make
+  a root or a drive) or beside a path part made of dots only (`"." + f() + "./x"` could make `..`); elsewhere, as in
+  `"testdata/" + t.Name() + ".golden"`, such a call passes; a call that creates or writes takes only a path built
   from `t.TempDir()` (directly or through a name), never one that starts with a literal or holds `..` in a literal;
   a file call used as a value (`f := os.WriteFile`, or the call's `(` on the next line) is refused. A call that
   transforms a literal (`filepath.Base("/etc/x")`, `strings.TrimPrefix("/etc/x", "/etc/")`) is judged by its first
   literal, so it is refused although its result is relative;
 - a package selector is read with any space, newline or comment around the dot (`os . Getenv`,
   `t./* */Setenv`), and never inside a string or rune literal (`"no net. Skipping"` is not code);
+- a file whose brackets do not balance outside strings, runes and comments is refused: the gate cannot read it (and
+  Go would not compile it);
 - `t.Setenv` only for the configured prefix, set to `t.TempDir()` or to a variable declared `x := t.TempDir()` in the
   statement just before the call (other such Setenv calls may stand between them, one `;` or newline apart); every
   `Setenv` in the file must be such a call. In a file that calls Setenv, `testing` must be the standard package
@@ -214,9 +219,17 @@ source text. It refuses a file call whose path starts with a literal at a root o
 worktree, and a write whose path starts with a literal or holds `..` in a literal; it cannot stop a test that
 writes to, or reads from, a path built from data at run time (a name bound to a literal elsewhere, a named constant,
 a function's result, a byte slice), opens a file through another package that takes a file name, builds other names
-from data, or reaches a resource through code it cannot see. A type alias or a type parameter that stands for
+from data, or reaches a resource through code it cannot see. Decided (12-09): a path built by an expression the
+gate cannot fold passes, just as a path held in a variable does. That covers a parenthesised or generic conversion
+(`(string)(":")`, `Id[string](":")`), a byte-slice conversion (`(string)([]byte{47, ...})`), a slice or index of a
+literal (`string("x/etc")[1:]`, `[]string{"x/etc"}[0][1:]`), a function literal, a call with more than one
+argument, or a call that holds a literal, in a `+` run (`"C" + strings.Repeat(":", 1) + "/x"`, `"C" + f("b") + "/x"`), and an implicit `http.Dir` conversion
+(`var d http.Dir = "/"`, a `"/"` passed to an `http.Dir` parameter or field). The path rules catch careless paths,
+not a determined author; the sandbox is the boundary for that. A type alias or a type parameter that stands for
 `http.Dir` is not read as a file call. A testing flag that writes a file is refused only when its name is a literal
-or a `+` run of literals: a flag name built from data is a known limit. Known limit: `net.Interface` is allowed
+or a `+` run of literals: a flag name built from data, or with a call or a conversion
+between its literals (`"test." + f() + "cpuprofile"`), is a known limit, and so is a ruled method name built that way
+(`"Unsafe" + f() + "Pointer"`). Known limit: `net.Interface` is allowed
 as a value type, and a method
 call on a value (`net.Interface{Index: 1}.Addrs()`) is not a package selector, so the gate does not see it read a
 network adapter. Likewise `reflect` can reach `t.Setenv` through a method name built at run time

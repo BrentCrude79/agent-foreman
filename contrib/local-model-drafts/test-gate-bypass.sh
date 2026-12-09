@@ -625,5 +625,38 @@ fresh; printf 'package a\n\nimport "os"\n\nvar L = []string{%s}\n\nvar R = %s"en
 t0=$(date +%s%N); expect "ok P3-5 a file with about 5000 literals and a 2000-literal + run" 0; t1=$(date +%s%N)
 ms=$(( (t1 - t0) / 1000000 )); [ "$ms" -lt 2000 ] && ok || bad "P3-5 judged in under 2 s: took $ms ms"
 
+# ---- fix pass 2 (12-09): owner "stop the chase". A call or a conversion between the literals of a + run in a path is
+# refused only where folding it could change the verdict (P2-2); a file whose brackets do not balance is refused (P3-3).
+# P2-2: the golden-file idiom passes (a call after a folder and before an extension cannot make a root, a drive or ..)
+tf 'b, _ := os.ReadFile("testdata/" + t.Name() + ".golden"); t.Log(len(b))'; expect "ok P2-2 the golden-file idiom" 0
+tf $'tc := struct{ name string }{"X"}\n\tb, _ := os.ReadFile("testdata/" + strings.ToLower(tc.name) + ".json"); t.Log(len(b))'; expect "ok P2-2 a lowered name between a folder and an extension" 0
+tf $'p := "x"\n\tb, _ := os.ReadFile(dir + "/" + filepath.Base(p) + ".bak"); t.Log(len(b))'; expect "ok P2-2 a base name after a folder held in a name" 0
+tf $'f := func() string { return "" }\n\tb, _ := os.ReadFile(filepath.Join(dir, "a/" + f() + ".x/" + f() + "/b.")); t.Log(len(b))'; expect "ok P2-2 calls beside parts that are not dots only" 0
+tf $'f := func() string { return "" }\n\tb, _ := os.ReadFile(filepath.Join(dir, "v" + f() + ".json")); t.Log(len(b))'; expect "ok P2-2 a one-letter part that does not lead" 0
+tf $'f := func() string { return "" }\n\tb, _ := os.ReadFile("_" + f() + ".txt"); t.Log(len(b))'; expect "ok P2-2 a one-character lead that is not a letter" 0
+# P2-2: still refused where folding matters: after a leading part that may be "" or one letter (a root or a drive)
+tf $'f := func() string { return "" }\n\tb, _ := os.ReadFile("" + f() + "x"); t.Log(len(b))'; expect "P2-2 a call after an empty leading literal" 3 "could become a root or a drive"
+tf $'f := func() string { return ":" }\n\tb, _ := os.ReadFile("C" + f() + "/x"); t.Log(len(b))'; expect "P2-2 a call after a one-letter leading literal" 3 "could become a root or a drive"
+tf $'f := func() string { return ":" }\n\tb, _ := os.ReadFile(strings.TrimSpace("x") + "C" + f() + "/x"); t.Log(len(b))'; expect "P2-2 a call after a leading run that may end as one letter" 3 "could become a root or a drive"
+tf $'f := func() string { return ":" }\n\tb, _ := os.ReadFile(filepath.Join("C" + f(), "x")); t.Log(len(b))'; expect "ok P2-2 a call after the last literal of a run (a known limit)" 0
+# P2-2: and beside a path part made of dots only (a ..)
+tf $'f := func() string { return "" }\n\tb, _ := os.ReadFile("." + f() + "./x"); t.Log(len(b))'; expect "P2-2 a call between dots" 3 "could become .."
+tf $'f := func() string { return "" }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x/." + f() + "./y"))'; expect "P2-2 a call after a dots-only last part" 3 "could become .."
+tf $'f := func() string { return "." }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x/" + f() + "./y"))'; expect "P2-2 a call before a dots-only first part" 3 "could become .."
+tf $'f := func() string { return "" }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x/." + "" + f() + "y"))'; expect "P2-2 a dots-only part ended by an empty literal" 3 "could become .."
+tf $'f := func() string { return "" }\n\t_, _ = os.ReadDir(filepath.Join(dir, `x\\.` + f() + ".y"))'; expect "P2-2 a dots-only part after a backslash" 3 "could become .."
+tf $'f := func() string { return "." }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x/" + f() + "."))'; expect "P2-2 a call before a dots-only last value" 3 "could become .."
+tf $'f := func() string { return "." }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x/" + f() + strings.TrimSpace("") + "./y"))'; expect "P2-2 a dots-only first part after an empty conversion" 3 "could become .."
+# outside a path, a call between literals is not folded: the decided known limit (owner 12-09 GATE-SPELL-Q), pinned
+tf $'f := func() string { return "" }\n\tm := reflect.ValueOf(t).MethodByName("Unsafe" + f() + "Pointer"); _ = m'; expect "ok a call between the parts of a ruled method name (the known limit)" 0
+tf $'f := func() string { return "" }\n\t_ = flag.Set("test." + f() + "cpuprofile", dir)'; expect "ok a call between the parts of a testing flag (the known limit)" 0
+tf $'f := func() string { return "" }\n\tt.Log("Unsafe" + f() + "Ptr", "test." + f() + "v", "Set" + f() + "env2")'; expect "ok P2-2 a call between literals that join into no ruled name" 0
+tf $'u := ""\n\tm := reflect.ValueOf(t).MethodByName("Unsafe" + u + "Pointer"); _ = m'; expect "ok P2-2 a name between the parts of a ruled name (the variable limit)" 0
+# P3-3: the gate refuses a file whose brackets do not balance outside strings, runes and comments
+tf $'x := (1 + 2))\n\t_ = x'; expect "P3-3 a closer with no opener" 3 "cannot read this file"
+tf $'x := []int{1, 2\n\t_ = x'; expect "P3-3 a bracket left open" 3 "cannot read this file"
+tf $'x := (1 + 2]\n\t_ = x'; expect "P3-3 a closer that does not match" 3 "cannot read this file"
+tf $'s := "a(b"\n\tt.Log(strings.IndexByte(s, \')\'), \'(\', "[", `{`) // ) ] }\n\t/* ( [ { */'; expect "ok P3-3 brackets inside strings, runes and comments" 0
+
 echo "test-gate-bypass: $pass passed, $fail failed ($GATE)"
 [ $fail -eq 0 ]
