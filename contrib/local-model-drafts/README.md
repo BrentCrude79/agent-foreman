@@ -131,11 +131,23 @@ Nothing is ever pushed.
   (`tls.Config` and the other value types stay allowed); `os.Hostname`, `os.TempDir` and the environment readers
   are refused (`t.TempDir()` is the test's temp folder); `os`, `net`, `net/http`, `httptest`, `crypto/tls`,
   `net/textproto`, `io/ioutil` and `path/filepath` may not be dot-imported; `reflect`'s `UnsafePointer` and
-  `UnsafeAddr` are refused;
-- file calls (`os` and `io/ioutil` calls that open, list or create a path, and `filepath`'s `Walk`, `WalkDir`, `Glob`
-  and `EvalSymlinks`): a path that starts with a literal at a root or a drive (`/x`, `\x`, `C:x`) is refused, and a
-  call that creates or writes takes only a path built from `t.TempDir()` (directly or through a name), never one that
-  starts with a literal or holds `..` in a literal; a file call used as a value (`f := os.WriteFile`) is refused;
+  `UnsafeAddr` are refused, as identifiers and as a literal (or a `+` run of literals) that is exactly the name
+  (`MethodByName("UnsafePointer")`); a literal that names a testing flag that writes a file (`"test.cpuprofile"`,
+  `"-test.outputdir=x"`: `outputdir`, `artifacts`, `coverprofile`, `gocoverdir`, the profiles, `trace`,
+  `testlogfile`, `fuzzcachedir`) is refused, since `flag.Set` or `os.Args` in `TestMain` sets it where no
+  command-line check sees it;
+- file calls (`os` and `io/ioutil` calls that open, list or create a path, `filepath`'s `Walk`, `WalkDir`, `Glob`
+  and `EvalSymlinks`, and `net/http`'s `ServeFile` and `Dir` conversion): a path that starts with a literal at a root
+  or a drive (`/x`, `\x`, `C:x`) is refused (an empty literal never leads: `filepath.Join("", "/x")` is `/x`), and
+  so is a root or a drive inside a function or composite literal in the path (`func() string { return "/x" }()`,
+  `[]string{"/x"}[0]`); a path may not climb above the worktree root through `..` parts (no more than the file's
+  folder is deep, since `go test` runs in the package folder); the gate reads only string literals in a path, so a
+  rune literal, a number converted to a string (`string(58)`), a call or a conversion between the literals of a `+`
+  run, and a sliced literal (`"x/etc"[1:]`) are refused there; a call that creates or writes takes only a path built
+  from `t.TempDir()` (directly or through a name), never one that starts with a literal or holds `..` in a literal;
+  a file call used as a value (`f := os.WriteFile`, or the call's `(` on the next line) is refused. A call that
+  transforms a literal (`filepath.Base("/etc/x")`, `strings.TrimPrefix("/etc/x", "/etc/")`) is judged by its first
+  literal, so it is refused although its result is relative;
 - a package selector is read with any space, newline or comment around the dot (`os . Getenv`,
   `t./* */Setenv`), and never inside a string or rune literal (`"no net. Skipping"` is not code);
 - `t.Setenv` only for the configured prefix, set to `t.TempDir()` or to a variable declared `x := t.TempDir()` in the
@@ -145,7 +157,12 @@ Nothing is ever pushed.
   (never with `:=`, `var` or `const`), and no file may declare a package-level `t`;
 - file names and literals from the lists; a string literal is judged both as written and as Go decodes it (`\x`,
   `\u`, `\U`, octal and simple escapes), and so is each run of literals joined by `+` (`"C" + ":/x"`, which Go folds
-  into one constant); a literal that is only a drive (`"C:"`) is refused; an escape the gate cannot read refuses;
+  into one constant), also through a conversion (`"C" + string(":") + "/x"`; a call with one argument between
+  literals may be a conversion, so the run is judged both folded and not, and a run with more than 12 of them is
+  refused); a literal that is only a drive (`"C:"`) is refused in a file call's path and in any argument of
+  `filepath.Join` or `path.Join` (elsewhere, such as a key prefix `"d:" + id`, it passes); an escape the gate cannot
+  read refuses. An allow-list entry is an exact written form: it never lifts the built-in drive, UNC or `.ssh`
+  rules, and it spares a value's decoded form only when that is the same text;
 - go runs with `GOWORK=off`, `GOENV=off`, `GOFLAGS=-mod=readonly -buildvcs=false`; variables that make go run another
   program, or steer git, are dropped; git runs by absolute path (`DRAFTS_GIT`), from the scripts' folder, with no
   hooks and no fsmonitor.
@@ -193,15 +210,19 @@ Around the model:
 ### What a static gate cannot stop
 
 A static gate stops accidents and crude tricks, not a determined attack; use the sandbox ladder. The gate reads
-source text. It refuses a file call whose path starts with a literal at a root or a drive, and a write whose path
-starts with a literal or holds `..` in a literal; it cannot stop a test that writes to, or reads from, a path
-built from data at run time (a name bound to a literal elsewhere, a function's result, a byte slice), opens a
-file through another package that takes a file name, builds other names from data, or reaches a resource through
-code it cannot see. Known limit: `net.Interface` is allowed as a value type, and a method
+source text. It refuses a file call whose path starts with a literal at a root or a drive or climbs above the
+worktree, and a write whose path starts with a literal or holds `..` in a literal; it cannot stop a test that
+writes to, or reads from, a path built from data at run time (a name bound to a literal elsewhere, a named constant,
+a function's result, a byte slice), opens a file through another package that takes a file name, builds other names
+from data, or reaches a resource through code it cannot see. A type alias or a type parameter that stands for
+`http.Dir` is not read as a file call. A testing flag that writes a file is refused only when its name is a literal
+or a `+` run of literals: a flag name built from data is a known limit. Known limit: `net.Interface` is allowed
+as a value type, and a method
 call on a value (`net.Interface{Index: 1}.Addrs()`) is not a package selector, so the gate does not see it read a
 network adapter. Likewise `reflect` can reach `t.Setenv` through a method name built at run time
-(`strings.Join([]string{"Set", "env"}, "")`) or a method chosen by index; the gate refuses a literal, or a run of
-literals joined by `+`, that is exactly `"Setenv"`. `t.Chdir` is not ruled.
+(`strings.Join([]string{"Set", "env"}, "")`) or a method chosen by index, and `UnsafePointer` or `UnsafeAddr`
+the same way; the gate refuses a literal, or a run of literals joined by `+`, that is exactly `"Setenv"`,
+`"UnsafePointer"` or `"UnsafeAddr"`. `t.Chdir` is not ruled.
 
 The sandbox ladder, from least to most isolation: a separate low-privilege account for the runner and the model; a
 container with no network and only the worktree mounted; a VM with no network and no shared folders. Climb it as far

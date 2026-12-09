@@ -1,5 +1,7 @@
 # Gate list: string literals that stay allowed although a refused-literals fragment matches them. EXACT match
-# only, one literal per line (the text between the quotes, as written). Blank lines and # lines are ignored.
+# only, one literal per line (the text between the quotes, as written). An entry never lifts the gate's built-in
+# drive, UNC or .ssh rules, and it spares the literal's decoded form only when that is the same text (an entry
+# holding an escape such as \x2e does not allow what the escape decodes to). Blank lines and # lines are ignored.
 # The file must exist (a missing list makes the gate refuse), but it may hold no entries.
 # Example entry (remove the leading # to use it):
 # fixtures/example_private_fixture

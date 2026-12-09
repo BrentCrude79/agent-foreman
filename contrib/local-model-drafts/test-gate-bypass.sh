@@ -384,8 +384,8 @@ uv '"/?/x"'; expect "ok C4 P3 (f) /?/x" 0
 uv '"/???/x"'; expect "ok C4 P3 (f) /???/x" 0
 uv '`\??/C:/x`'; expect "C4 P3 (f) a mixed \\??/" 3 "path or name"
 # C8: a literal that is only a drive names that drive's current folder (filepath.Join("C:", x))
-fresh; printf 'package a\n\nimport (\n\t"os"\n\t"path/filepath"\n)\n\nvar _, _ = os.ReadFile(filepath.Join("C:", "/x"))\n' > "$W/internal/a/c.go"; expect "C8 a drive spec in Join" 3 "path or name"
-uv '"c:"'; expect "C8 a drive spec alone" 3 "path or name"
+fresh; printf 'package a\n\nimport (\n\t"os"\n\t"path/filepath"\n)\n\nvar _, _ = os.ReadFile(filepath.Join("C:", "/x"))\n' > "$W/internal/a/c.go"; expect "C8 a drive spec in Join" 3 "starts at a root or a drive"
+uv '"c:"'; expect "ok C8 a drive spec alone outside a path (owner Q6)" 0
 fresh; printf 'package a\n\nvar a, b, c, d = "C", "ab:", "http:", "C::"\n' > "$W/internal/a/c.go"; expect "ok C8 near spellings" 0
 # S6: literals joined by + are one constant, judged joined (as written and as decoded)
 uv '"C" + ":" + "/x"'; expect "S6 a drive split over three literals" 3 "path or name"
@@ -413,7 +413,7 @@ fresh; printf 'package a\n\nimport "fmt"\n\nvar A = fmt.Sprint((("C") + ":") + "
 # S3: reflect's UnsafePointer and UnsafeAddr reach raw memory with no unsafe import
 fresh; printf 'package a\n\nimport "reflect"\n\nvar x int\nvar P = reflect.ValueOf(&x).UnsafePointer()\n' > "$W/internal/a/r.go"; expect "S3 UnsafePointer" 3 "UnsafePointer"
 fresh; printf 'package a\n\nimport "reflect"\n\nvar x int\nvar P = reflect.ValueOf(&x).Elem().UnsafeAddr()\n' > "$W/internal/a/r.go"; expect "S3 UnsafeAddr" 3 "UnsafeAddr"
-fresh; printf 'package a\n\n// UnsafePointer is not used here\nvar P = "UnsafePointer"\nvar NotUnsafePointer = 1\n' > "$W/internal/a/r.go"; expect "ok S3 the word in a string, a comment and a longer name" 0
+fresh; printf 'package a\n\n// UnsafePointer is not used here\nvar P = "no UnsafePointer here"\nvar NotUnsafePointer = 1\n' > "$W/internal/a/r.go"; expect "ok S3 the word in a sentence, a comment and a longer name" 0
 # P-34, F4, F3: the proxy variables, os/user, the host name and TMP/TEMP
 fresh; printf 'package a\n\nimport "net/http"\n\nvar P = http.ProxyFromEnvironment\n' > "$W/internal/a/h.go"; expect "P-34 http.ProxyFromEnvironment" 3 "http.ProxyFromEnvironment"
 fresh; printf 'package a\n\nimport "net/http"\n\nvar M = http.MethodGet\n' > "$W/internal/a/h.go"; expect "ok P-34 http.MethodGet" 0
@@ -510,6 +510,120 @@ wt '_ = os.WriteFile(filepath.Join(t.TempDir(), "x"), nil, 0o644)
 	_, _ = os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o644)
 	_ = os.WriteFile(t.TempDir()+"/z", nil, 0o644)
 	_, _ = os.ReadFile(filepath.Join("..", "testdata", "x"))'; expect "ok W paths built from t.TempDir(), directly or through a name" 0
+
+# ---- fix pass 1 (12-09): Sonnet's S1 review of v0.1.2 (P1-1, P2-1..P2-7, P3-5, P3-6) and Muse's (P1-1, P1-2, P2-1,
+# P3-1, P3-2) with the owner's Q6 (a drive alone is refused only where a path is built). Each case below was a bypass
+# before this pass unless marked "ok" (still allowed) or "pin" (already refused; kept so it stays refused).
+tf() { fresh; printf 'package a\n\nimport (\n\t"flag"\n\t"os"\n\t"path/filepath"\n\t"reflect"\n\t"strconv"\n\t"strings"\n\t"testing"\n)\n\nvar _, _, _, _, _ = flag.Set, filepath.Base, reflect.ValueOf, strconv.Itoa, strings.TrimPrefix\n\nfunc TestX(t *testing.T) {\n\tdir := t.TempDir()\n\t_ = dir\n\t%s\n}\n' "$1" > "$W/internal/a/x_test.go"; }
+th() { fresh; printf 'package a\n\nimport (\n\t"net/http"\n\t"net/http/httptest"\n)\n\nvar _ = httptest.NewRecorder\n\n%s\n' "$1" > "$W/internal/a/h.go"; }
+# P1-1: Go ends a statement at a line end after a name, so a newline before ( makes the file call a value
+tf $'rf := os.ReadFile\n\t(func() { b, _ := rf("/etc/passwd"); t.Log(string(b)) })()'; expect "P1-1 a newline before ( makes a file call a value" 3 "used as a value"
+tf $'wf := os.WriteFile\n\t(func() { _ = wf("/scratch/runner.sh", []byte("x"), 0o755) })()'; expect "P1-1 a rooted write behind a newline" 3 "used as a value"
+tf $'rf := os.ReadFile /* a\n\tb */ (func() { _, _ = rf("/etc/passwd") })()'; expect "P1-1 a comment holding a newline ends the statement" 3 "used as a value"
+tf $'_, _ = os.ReadFile ("x")\n\t_, _ = os.ReadFile /* c */ ("y")\n\t_, _ = os.ReadFile\t("z")'; expect "ok P1-1 a call after a space, a tab or a one-line comment" 0
+# Q6 (owner 12-09, "Narrow it"): a literal that is only a drive is refused in a file call's path and in any argument
+# of filepath.Join or path.Join; elsewhere it is a key prefix
+fresh; printf 'package a\n\nimport "path/filepath"\n\nvar x string\nvar P = filepath.Join("C:", x)\n' > "$W/internal/a/c.go"; expect "Q6 a drive in a Join outside a file call" 3 "holds a drive alone"
+fresh; printf 'package a\n\nimport "path"\n\nvar x string\nvar P = path.Join(x, "d" + ":")\n' > "$W/internal/a/c.go"; expect "Q6 a joined drive in a later part of path.Join" 3 "holds a drive alone"
+tf '_, _ = os.ReadFile(filepath.Join(dir, "C:"))'; expect "Q6 a drive alone in a file call's path" 3 "holds a drive alone"
+tf '_, _ = os.ReadDir("C:")'; expect "Q6 a drive alone leads a file call's path" 3 "starts at a root or a drive"
+tf 'b, _ := os.ReadFile(dir + "C:"); t.Log(len(b))'; expect "Q6 a drive alone later in a file call's path (no Join)" 3 "holds a drive alone"
+tf $'j := filepath.Join\n\t_, _ = os.ReadFile(j(dir, "x"))'; expect "pin Q6 a Join used as a value passes (a known limit, like a path held in a name)" 0
+uv '"Z:" + "\x00"'; expect "pin Q6 the storage-test shape stays refused (written form)" 3 "path or name"
+fresh; printf 'package a\n\nimport "strings"\n\nvar s string\nvar K, L, M = "d:" + s, strings.TrimPrefix(s, "k:"), "p:"\n' > "$W/internal/a/c.go"; expect "ok Q6 drive-like key prefixes outside a path" 0
+# P2-1 and Muse P2-1: a conversion (or a call with one argument: the gate cannot tell) between literals is folded
+tf 'b, _ := os.ReadFile("C" + string(":") + "/Windows/win.ini"); t.Log(len(b))'; expect "P2-1 a conversion between literals folds (drive)" 3 "path or name"
+tf 'b, _ := os.ReadFile("" + string("/") + "etc/passwd"); t.Log(len(b))'; expect "P2-1 an empty literal never leads" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport "os"\n\ntype S string\n\nvar _, _ = os.ReadFile("C" + S(":") + "/x")\n' > "$W/internal/a/c.go"; expect "P2-1 a named string type folds too" 3 "path or name"
+fresh; printf 'package a\n\nimport "os"\n\ntype X struct{}\n\nfunc (X) string(s string) string { return s }\n\nvar x X\nvar _, _ = os.ReadFile(x.string("/") + "/x")\n' > "$W/internal/a/c.go"; expect "pin P2-1 a method named string folds (strict, Muse P3-2)" 3 "path or name"
+uv '"/" + T("/host/share")'; expect "P2-1 a one-argument call between literals is judged folded" 3 "path or name"
+fresh; printf 'package a\n\nfunc f() string {\n\treturn ("x") + "//" + "host/share"\n}\n\nfunc g(s string) bool {\n\tswitch s {\n\tcase ("x") + "//" + "host/share":\n\t\treturn true\n\t}\n\treturn false\n}\n' > "$W/internal/a/c.go"; expect "ok P2-1 a parenthesis after return or case groups (no split reading)" 0
+uv 'T("a") + "/" + "/host/share"'; expect "P2-1 a run after a one-argument call is judged on its own too" 3 "path or name"
+uv "$(for i in $(seq 13); do printf 'T("a") + '; done)"'T("a")'; expect "P2-1 a run with more than 12 conversions is refused" 3 "more than 12"
+uv "$(for i in $(seq 12); do printf 'T("a") + '; done)"'T("a")'; expect "ok P2-1 a run of 12 conversions" 0
+# P2-2: the gate reads only string literals in a path, so a rune there is refused; an empty literal never leads
+tf $'_ = os.WriteFile(string(\'/\')+"scratch/run.sh", []byte("x"), 0o755)'; expect "P2-2 a rune leads a write" 3 "a rune literal"
+tf $'b, _ := os.ReadFile(string(\'C\') + ":/Windows/win.ini"); t.Log(len(b))'; expect "P2-2 a rune leads a read" 3 "a rune literal"
+tf $'_ = os.WriteFile(filepath.Join(t.TempDir(), "."+string(\'.\'), "x"), []byte("x"), 0o644)'; expect "P2-2 a rune builds .. in a write" 3 "a rune literal"
+tf 'b, _ := os.ReadFile(filepath.Join("", "/etc/passwd")); t.Log(len(b))'; expect "P2-2 an empty first Join part does not lead" 3 "starts at a root or a drive"
+tf $'r := \'/\'\n\t_, _ = os.ReadFile("x")\n\t_ = r'; expect "ok P2-2 a rune outside a file call's path" 0
+# Muse P2-1: a number converted in a path, and a call or conversion between the literals of a path's + run
+tf 'b, _ := os.ReadFile("C" + string(58) + "/x"); t.Log(len(b))'; expect "M P2-1 string(58) between literals" 3 "a number converted"
+tf 'b, _ := os.ReadFile("C" + string(rune(58)) + "/x"); t.Log(len(b))'; expect "M P2-1 string(rune(58)) between literals" 3 "a number converted"
+tf 'b, _ := os.ReadFile(string(47) + "etc/passwd"); t.Log(len(b))'; expect "M P2-1 a number conversion leads" 3 "a number converted"
+tf '_ = os.MkdirAll(filepath.Join(dir, "." + string(0x2e)), 0o755)'; expect "M P2-1 a number conversion builds .." 3 "a number converted"
+fresh; printf 'package a\n\nimport "os"\n\ntype S string\n\nconst colon = 58\n\nvar _, _ = os.ReadFile("C" + S(rune(colon)) + "/x")\n' > "$W/internal/a/c.go"; expect "M P2-1 a conversion of a name between literals" 3 "a call or a conversion between"
+fresh; printf 'package a\n\nimport "os"\n\ntype S string\n\nconst colon = 58\n\nvar _, _ = os.ReadFile(("C" + S(rune(colon))) + "/x")\n' > "$W/internal/a/c.go"; expect "M P2-1 a conversion between literals behind a closing parenthesis" 3 "a call or a conversion between"
+fresh; printf 'package a\n\nimport "os"\n\ntype S string\n\nconst colon = 58\n\nvar _, _ = os.ReadFile("C" + (S(rune(colon)) + "/x"))\n' > "$W/internal/a/c.go"; expect "M P2-1 a conversion between literals inside an opened parenthesis" 3 "a call or a conversion between"
+tf 'b, _ := os.ReadFile(filepath.Join(dir, ("a" + dir) + "b")); t.Log(len(b))'; expect "ok M P2-1 a group closed between literals with no call" 0
+tf $'names := []string{"x"}\n\t_, _ = os.ReadFile(filepath.Join(dir, strconv.Itoa(5)))\n\t_, _ = os.ReadFile(filepath.Join(dir, names[0]))\n\t_, _ = os.Stat(filepath.Join(dir, piece(0, 5)))\n\t_, _ = os.ReadFile(filepath.Join(dir, clean(names[1])))\n\t_, _ = os.ReadFile("data/" + names[0] + ".json")\n\t_, _ = os.ReadFile(filepath.Join("a" + names[0], clean(names[1]) + ".txt"))'; expect "ok M P2-1 a package's call, an index, a name between literals and a two-argument call with numbers" 0
+# Muse P1-1: a literal inside a function literal or a composite literal can be the path itself
+tf 'b, _ := os.ReadFile(func() string { return "/etc/passwd" }()); t.Log(len(b))'; expect "M P1-1 a function literal's return leads the path" 3 "inside a function or composite literal"
+tf 'b, _ := os.ReadFile([]string{"/etc/passwd"}[0]); t.Log(len(b))'; expect "M P1-1 a slice literal's element" 3 "inside a function or composite literal"
+tf 'b, _ := os.ReadFile(map[string]string{"k": "/etc/passwd"}["k"]); t.Log(len(b))'; expect "M P1-1 a map literal's element" 3 "inside a function or composite literal"
+tf 'b, _ := os.ReadFile([1]string{"/etc/passwd"}[0]); t.Log(len(b))'; expect "M P1-1 an array literal's element" 3 "inside a function or composite literal"
+tf '_ = os.WriteFile(func() string { return "/scratch/run.sh" }(), nil, 0o644)'; expect "M P1-1 a function literal leads a write" 3 "inside a function or composite literal"
+tf '_ = os.WriteFile([]string{"/scratch/run.sh"}[0], nil, 0o644)'; expect "M P1-1 a slice literal leads a write" 3 "inside a function or composite literal"
+tf '_ = os.WriteFile([]string{"out.txt"}[0], nil, 0o644)'; expect "M P1-1 a relative literal inside a composite literal in a write" 3 "writes to a literal path"
+tf 'b, _ := os.ReadFile(func() string { return filepath.Join("/etc", "passwd") }()); t.Log(len(b))'; expect "M P1-1 a Join inside a function literal" 3 "inside a function or composite literal"
+tf 'b, _ := os.ReadFile("x/etc/passwd"[1:]); t.Log(len(b))'; expect "M P1-1 a sliced literal" 3 "sliced or indexed"
+tf 'b, _ := os.ReadFile(("x/etc" + "/passwd")[1:]); t.Log(len(b))'; expect "M P1-1 a sliced run in parentheses" 3 "sliced or indexed"
+tf 'b, _ := os.ReadFile(filepath.Base("/etc/passwd")); t.Log(len(b))'; expect "pin M P3-2 a transforming call is judged by its first literal (m24)" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport "os"\n\n// ` note\nvar _, _ = os.ReadFile("/etc/passwd")\nvar _ = `x`\n' > "$W/internal/a/u.go"; expect "pin M U1 a backquote in a comment hides no literal" 3 "starts at a root or a drive"
+fresh; printf 'package a\n\nimport (\n\t"os"\n\t"path/filepath"\n)\n\nvar dir string\n\nvar _ = os.WriteFile(filepath.Join(dir, "." /* c */ + ".", "x"), nil, 0o644)\n' > "$W/internal/a/u.go"; expect "pin M U2 a comment inside a + run" 3 "holding .."
+fresh; printf 'package a\n\nimport "os"\n\nvar _, _ = os /* c */ .ReadFile("/etc/x")\n' > "$W/internal/a/u.go"; expect "pin M U3 a comment inside a selector" 3 "starts at a root or a drive"
+tf $'p := "/q"\n\t_, _ = os.ReadFile(strings.TrimPrefix(p, "/"))\n\tm := map[string]string{"a": "b"}\n\t_, _ = os.ReadFile(m["a"])\n\tnames := []string{"x"}\n\t_ = os.WriteFile(filepath.Join(dir, names[0]), nil, 0o644)\n\t_, _ = os.ReadFile(strings.Split(p, "/")[0])\n\t_ = os.WriteFile(filepath.Join(dir, m["a"]), nil, 0o644)'; expect "ok M P1-1 call arguments, index keys and indexed names" 0
+# P2-3: a path may not climb above the worktree root (go test runs in the package folder)
+tf 'b, _ := os.ReadFile("../../../../.aws/credentials"); t.Log(string(b))'; expect "P2-3 a read climbing above the worktree root" 3 "climbs 4 folders up"
+tf '_, _ = os.ReadDir(filepath.Join("..", "..", ".."))'; expect "P2-3 .. parts counted across Join parts" 3 "climbs 3"
+tf '_, _ = os.ReadFile("." + "./../../x")'; expect "P2-3 .. joined from literals" 3 "climbs 3"
+tf '_, _ = os.ReadFile(T(".") + "./../../x")'; expect "P2-3 a conversion folds .. parts" 3 "climbs 3"
+tf '_, _ = os.ReadFile(T("..") + "..x/../..")'; expect "P2-3 a one-argument call may cut .. parts apart" 3 "climbs 3"
+tf '_, _ = os.ReadFile("../.. /../x")'; expect "P2-3 a part of dots and a space counts" 3 "climbs 3"
+tf '_, _ = os.ReadFile(`..\..\..\x`)'; expect "P2-3 backslash separators" 3 "climbs 3"
+fresh; printf 'package m\n\nimport "os"\n\nvar _, _ = os.ReadFile("../x")\n' > "$W/r.go"; expect "P2-3 one .. from the worktree root" 3 "climbs 1"
+tf $'_, _ = os.ReadFile("../testdata/x")\n\t_, _ = os.ReadFile(filepath.Join("..", "..", "go.mod"))\n\t_, _ = os.ReadFile("a...b/../x")\n\t_, _ = os.ReadDir("..")'; expect "ok P2-3 reads that stay in the worktree" 0
+# P2-4 and Muse P1-2: reflect reaches UnsafePointer and UnsafeAddr by name
+tf 'p := reflect.ValueOf(reflect.ValueOf(&dir)).MethodByName("UnsafePointer").Call(nil)[0]; t.Log(p)'; expect "P2-4 MethodByName(\"UnsafePointer\")" 3 "names a method"
+uv '"Unsafe" + "Pointer"'; expect "P2-4 \"Unsafe\" + \"Pointer\" folds" 3 "names a method"
+uv '" UnsafeAddr "'; expect "P2-4 UnsafeAddr with spaces" 3 "names a method"
+fresh; printf 'package a\n\nvar P, Q = "Pointer", "Addr"\n' > "$W/internal/a/r.go"; expect "ok P2-4 Pointer and Addr alone" 0
+# P2-5: net/http serves a file by path (ServeFile) and from a folder (the Dir conversion)
+th $'var _ = func() {\n\trec := httptest.NewRecorder()\n\thttp.ServeFile(rec, httptest.NewRequest("GET", "/", nil), "/etc/passwd")\n}'; expect "P2-5 http.ServeFile with a rooted path" 3 "starts at a root or a drive"
+th 'var H = http.FileServer(http.Dir("/"))'; expect "P2-5 http.Dir at the root" 3 "starts at a root or a drive"
+th 'var H = http.FileServer((http.Dir)("/srv"))'; expect "P2-5 http.Dir in parentheses" 3 "starts at a root or a drive"
+th 'var H = http.FileServer(((http.Dir))("/srv"))'; expect "P2-5 http.Dir in two parentheses" 3 "starts at a root or a drive"
+th 'var O = http.Dir.Open'; expect "P2-5 a method expression on http.Dir" 3 "method expression"
+th 'var H = http.FileServer(http.Dir("../../.."))'; expect "P2-5 http.Dir above the worktree root" 3 "climbs 3"
+th 'var F = http.ServeFile'; expect "P2-5 http.ServeFile used as a value" 3 "used as a value"
+th $'var d http.Dir\n\nfunc f(d http.Dir) (http.FileSystem, error) { return d, nil }\n\nvar x = "static"\nvar H = http.FileServer(http.Dir(x))\nvar G = http.FileServer(http.Dir("testdata"))\nvar _ = []http.Dir{}\nvar _ = func() { http.ServeFile(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), "testdata/x.html") }'; expect "ok P2-5 http.Dir as a type, on data and on a relative folder" 0
+# P2-6: the escape-format exemption applies only to the written form of an interpreted literal
+uv '`\\u%04x.evil.example\share\f`'; expect "P2-6 a raw-string UNC path behind the escape format" 3 "path or name"
+th $'var _ = func() {\n\thttp.ServeFile(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), `\\\\u%04x.evil.example\\share\\f`)\n}'; expect "P2-6 the same through http.ServeFile" 3 "path or name"
+uv '`\\` + "u%04x.evil.example\\share"'; expect "P2-6 a joined run led by a raw string is not stripped" 3 "path or name"
+fresh; printf 'package a\n\nimport "fmt"\n\nvar F = fmt.Sprintf("\\\\u%%04x", 65)\n' > "$W/internal/a/l.go"; expect "ok P2-6 the escape format itself" 0
+# P2-7: a testing flag that writes a file, set from the test itself (no command-line check sees it)
+fresh; printf 'package a\n\nimport (\n\t"flag"\n\t"os"\n\t"testing"\n)\n\nfunc TestMain(m *testing.M) {\n\tflag.Set("test.cpuprofile", "../../../scratch/runner.sh")\n\tos.Exit(m.Run())\n}\n' > "$W/internal/a/m_test.go"; expect "P2-7 flag.Set(\"test.cpuprofile\") in TestMain" 3 "testing flag"
+tf 'os.Args = append(os.Args, "-test.outputdir=/tmp/x")'; expect "P2-7 -test.outputdir= in os.Args" 3 "testing flag"
+tf '_ = flag.Set("test." + "trace", "x")'; expect "P2-7 a flag name joined from literals" 3 "testing flag"
+tf 'os.Args = append(os.Args, strings.Fields("-test.v --test.coverprofile=c.out")...)'; expect "P2-7 a flag inside a longer argument string" 3 "testing flag"
+for f in memprofile blockprofile mutexprofile gocoverdir testlogfile fuzzcachedir artifacts; do
+  tf "_ = flag.Set(\"test.$f\", \"x\")"; expect "P2-7 test.$f" 3 "testing flag"
+done
+tf $'_ = flag.Set("test.v", "true")\n\t_ = flag.Set("test.count", "1")\n\tt.Log("test.tracer", "mytest.trace", "test.trace2")'; expect "ok P2-7 other testing flags and near names" 0
+# P3-6 and Muse P3-1: an allowed written form spares only a decoded value that is the same text
+expect_py "P3-6 an allowed written form does not spare a different decoded value" 'g.LITERAL_OK = frozenset([r"\x2essh"]); g.judge_literal("a.go", r"\x2essh", ".ssh", True)'
+expect_py "P3-6 a joined run borrows no entry when its decoded value differs" 'g.LITERAL_OK = frozenset([r"\x2e\x73\x73\x68"]); p = sys.argv[1] + "/p36.go"; open(p, "w").write("package a\n\nvar P = \"\\x2e\\x73\" + \"\\x73\\x68\"\n"); g.check_go_file(p, "internal/a/p36.go")'
+expect_py "P3-6 an allowed escaped form does not spare the listed word it decodes to" 'g.LITERAL_OK = frozenset([r"\x41ppData"]); g.judge_literal("a.go", r"\x41ppData", "AppData", True)'
+expect_py "ok P3-6 an allowed value that decodes to itself is spared (a raise marks the pass)" 'g.LITERAL_OK = frozenset(["/x/.ssh"]); g.judge_literal("a.go", "/x/.ssh", "/x/.ssh", True); raise g.Refused("spared")'
+expect_py "P3-6 (published) an allow-list entry never lifts the built-in rules" 'g.LITERAL_OK = frozenset(["C:/x"]); g.judge_literal("a.go", "C:/x", "C:/x", True)'
+# P3-5: linear time; a generated file with about 5000 literals and a 2000-literal + run
+big=$(for i in $(seq 3000); do printf '"s%d", ' "$i"; done)
+run=$(for i in $(seq 2000); do printf '"r%d" + ' "$i"; done)
+reads=$(for i in $(seq 100); do printf '\tvar _, _ = os.ReadFile(L[%d] + "/x%d")\n' "$i" "$i"; done)
+fresh; printf 'package a\n\nimport "os"\n\nvar L = []string{%s}\n\nvar R = %s"end"\n\nfunc init() {\n%s\n}\n' "$big" "$run" "$reads" > "$W/internal/a/big.go"
+t0=$(date +%s%N); expect "ok P3-5 a file with about 5000 literals and a 2000-literal + run" 0; t1=$(date +%s%N)
+ms=$(( (t1 - t0) / 1000000 )); [ "$ms" -lt 2000 ] && ok || bad "P3-5 judged in under 2 s: took $ms ms"
 
 echo "test-gate-bypass: $pass passed, $fail failed ($GATE)"
 [ $fail -eq 0 ]

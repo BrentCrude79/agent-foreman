@@ -9,6 +9,7 @@ well-hidden attack: a real sandbox is the boundary this gate does not replace.
   (the third argument is ignored: the worktree is taken from the working folder, never from git)
   python -I drafts_gate.py check <worktree>                           files only; exit 0 or 3
 """
+import bisect
 import fnmatch
 import os
 import re
@@ -136,14 +137,39 @@ OS_DENY = {
 # is os.DirFS's argument.) A path whose leading literal starts at a root or a drive (/x, \x, C:x, C:) names a place
 # outside the worktree. A call in WRITE_CALLS (it creates or writes) may not take a path that starts with any literal
 # (a test writes only under t.TempDir(): filepath.Join(t.TempDir(), "x") or a name bound to it) or that holds ".."
-# in a literal. A file call used as a value (f := os.WriteFile) is refused: its path would never be read.
+# in a literal. A file call used as a value (f := os.WriteFile) is refused: its path would never be read. A path may
+# not climb above the worktree root through ".." parts, and the gate refuses what it cannot read in a path
+# (check_path_arg).
 FILE_CALLS = {
     "os": {"Open": (0,), "OpenFile": (0,), "Create": (0,), "ReadFile": (0,), "WriteFile": (0,), "ReadDir": (0,),
            "Stat": (0,), "Lstat": (0,), "Readlink": (0,), "Mkdir": (0,), "MkdirAll": (0,), "MkdirTemp": (0,),
            "CreateTemp": (0,), "DirFS": (0,), "CopyFS": (0,), "OpenRoot": (0,), "OpenInRoot": (0,)},
     "io/ioutil": {"ReadFile": (0,), "WriteFile": (0,), "ReadDir": (0,), "TempDir": (0,), "TempFile": (0,)},
     "path/filepath": {"Walk": (0,), "WalkDir": (0,), "Glob": (0,), "EvalSymlinks": (0,)},
+    # Fix pass 1 (P2-5): net/http opens ServeFile's name itself, and http.Dir("/") serves from that folder.
+    # ServeFileFS, FileServerFS and FS take an fs.FS (names relative to it, like io/fs); ServeContent's name only
+    # picks a content type.
+    "net/http": {"ServeFile": (2,), "Dir": (0,)},
 }
+# Names in FILE_CALLS that are types: a use that is not a conversion (var d http.Dir, func f(d http.Dir)) passes;
+# a conversion, also with the type in parentheses, is read like a call. A type alias or a type parameter standing for
+# http.Dir is a known limit.
+FILE_TYPES = {"net/http": {"Dir"}}
+# Fix pass 1 (owner 12-09, FM-V012-Q6 "Narrow it"): a literal that is only a drive ("C:") names that drive's current
+# folder where a path is built, so it is refused in a file call's path and in any argument of a Join; elsewhere
+# ("d:" + key) it is a key prefix and passes.
+JOIN_CALLS = {"path/filepath": {"Join"}, "path": {"Join"}}
+DRIVE_ONLY = re.compile(r"^[A-Za-z]:$")
+# Fix pass 1 (P2-7): the testing flags that write a file or a folder (src/testing of go1.27.4 and go1.27.1), set
+# from the test itself (flag.Set, flag.Lookup(..).Value.Set, os.Args in TestMain) where no command-line check
+# sees them. test.artifacts writes under test.outputdir (or _artifacts in the package folder). A flag inside a longer
+# argument string ("-test.v -test.trace=x", split later) counts too. A flag name built from data is a known limit.
+TEST_FLAG_FILE = re.compile(r"(?:^|\s)-{0,2}test\.(?:outputdir|artifacts|coverprofile|gocoverdir|memprofile|"
+                            r"cpuprofile|blockprofile|mutexprofile|trace|testlogfile|fuzzcachedir)(?:[=\s]|$)")
+# Method names the gate rules, refused as a literal (or a + run) that is exactly the name: reflect's MethodByName or
+# a Method(i).Name compare reaches them with no selector in the code (Setenv: api-review-sg6port-1201 P2-3; the
+# Unsafe ones: fix pass 1, P2-4).
+RULED_NAMES = {"Setenv", "UnsafePointer", "UnsafeAddr"}
 # OpenFile counts as a write whatever its flags; OpenRoot's root takes writes through the returned os.Root.
 WRITE_CALLS = {
     "os": {"OpenFile", "Create", "WriteFile", "Mkdir", "MkdirAll", "MkdirTemp", "CreateTemp", "CopyFS", "OpenRoot"},
@@ -179,9 +205,11 @@ def read_list(key):
 # network share too, and \??\ (or a bare \??) names an NT path. The host may hold a space but not start with a space
 # or a tab (only those two: another space character such as U+00A0 is refused), and it ends at a colon (no Windows
 # server name holds one), so fixtures such as "// note" and "//go:build x" still pass. A literal that is only a
-# drive ("C:") names that drive's current folder, for example as filepath.Join("C:", x).
-BAD_LITERAL_BASE = (r"^[A-Za-z]:[\\/]|^[A-Za-z]:$|^\\\\|^[\\/]{2}[\\/]*[^\\/ \t:][^\\/:]*(?:[\\/]|$)"
+# drive ("C:") is refused only where a path is built (DRIVE_ONLY: a file call's path and any argument of a Join).
+BAD_LITERAL_BASE = (r"^[A-Za-z]:[\\/]|^\\\\|^[\\/]{2}[\\/]*[^\\/ \t:][^\\/:]*(?:[\\/]|$)"
                     r"|^[\\/]\?\?(?:[\\/]|$)|\.ssh")
+# An allow-list entry never lifts the built-in part: an allowed literal is still judged by it (fix pass 1, P3-6).
+BUILTIN_LITERAL = re.compile(BAD_LITERAL_BASE, re.I)
 BAD_LITERAL = None
 REFUSED_NAMES = None
 LITERAL_OK = None
@@ -660,63 +688,126 @@ def string_spans(code):
     return spans
 
 
-# Between two string literals of one constant: a single + with only space and parentheses around it.
-CHAIN_GAP = re.compile(r"[\s()]*\+[\s()]*")
-# Keywords that may stand right before a grouping parenthesis, and the string conversion (it keeps a constant
-# constant); any other name, or ) ] }, before a ( makes it a call's.
-GROUP_KEYWORDS = {"return", "case", "if", "for", "switch", "range", "go", "defer", "else", "select", "var", "const",
-                  "string"}
+# Fix set 12-09 (S6) and fix pass 1 (P2-1, P3-5, Muse P2-1). Go folds string literals joined by + into one constant,
+# through grouping parentheses and through conversions such as string(":") or S(":") (type S string). Between two
+# literals of one run stand closing parentheses, one +, then opening parentheses or a name and a parenthesis (T( or
+# pkg.T(). A parenthesis after ), ] or }, or one that holds a comma at its level, is a call's: it ends the run. A name
+# with one argument, T(x), is a conversion or a call and the gate cannot tell which (a method or a shadowed name
+# called string included), so the run is cut there into segments and every union of neighbouring segments is judged:
+# a conversion folds them, a call's result stands between them. A run with more than SOFT_MAX such cuts is refused.
+CHAIN_GAP = re.compile(r"[\s)]*\+(?:[\s(]|[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)?\s*\()*")
+# Keywords that may stand right before a grouping parenthesis.
+GROUP_KEYWORDS = {"return", "case", "if", "for", "switch", "range", "go", "defer", "else", "select", "var", "const"}
+SOFT_MAX = 12
 
 
-def joined(code, blank, a, b):
-    """Whether go folds the literal ending at a and the one starting at b into one constant: only a + between them,
-    with space and grouping parentheses. A ) that closes a call's arguments ends the run (f("/") + "x" is not "//x")."""
+def brackets(blank):
+    """One pass over the code (literals blanked): each ( and ) mapped to its partner, and the set of ( that hold a
+    comma at their own level (a call with more than one argument)."""
+    partner, comma, stack = {}, set(), []
+    opener = {")": "(", "]": "[", "}": "{"}
+    for i, c in enumerate(blank):
+        if c in "([{":
+            stack.append(i)
+        elif c in opener:
+            if stack and blank[stack[-1]] == opener[c]:
+                j = stack.pop()
+                if c == ")":
+                    partner[i], partner[j] = j, i
+        elif c == "," and stack and blank[stack[-1]] == "(":
+            comma.add(stack[-1])
+    return partner, comma
+
+
+def paren_kind(blank, k, comma):
+    """The ( at k: "group" after an operator, a grouping keyword or nothing; "soft" after any other name, with one
+    argument (a conversion or a call); "call" after ), ] or }, or with a comma at its level."""
+    p = k - 1
+    while p >= 0 and blank[p].isspace():
+        p -= 1
+    if p < 0:
+        return "group"
+    if blank[p] in ")]}":
+        return "call"
+    if not (blank[p].isalnum() or blank[p] == "_"):
+        return "group"
+    q = p
+    while q > 0 and (blank[q - 1].isalnum() or blank[q - 1] == "_"):
+        q -= 1
+    if blank[q:p + 1] in GROUP_KEYWORDS:
+        return "group"
+    return "call" if k in comma else "soft"
+
+
+def joint(code, blank, br, a, b):
+    """How the literal ending at a and the one starting at b are joined: "hard" (one constant), "soft" (a conversion
+    or a call stands between them) or None (not one run)."""
     if not CHAIN_GAP.fullmatch(code, a, b):
-        return False
+        return None
+    partner, comma = br
+    kind = "hard"
     for j in range(a, b):
-        if code[j] != ")":
+        if code[j] == ")":
+            k = partner.get(j)
+            if k is None:
+                return None
+        elif code[j] == "(":
+            k = j
+        else:
             continue
-        depth, k = 0, j
-        while k >= 0:
-            depth += {")": 1, "(": -1}.get(blank[k], 0)
-            if depth == 0:
-                break
-            k -= 1
-        if k < 0:
-            return False
-        before = blank[:k].rstrip()
-        word = re.search(r"\w+$", before)
-        if before[-1:] in (")", "]", "}") or (word and word.group(0) not in GROUP_KEYWORDS):
-            return False
-    return True
+        pk = paren_kind(blank, k, comma)
+        if pk == "call":
+            return None
+        if pk == "soft":
+            kind = "soft"
+    return kind
 
 
-def chain_at(code, blank, spans, k):
-    """The literals spans[k], spans[k+1], ... that are joined only by + (go folds them into one constant), as raw
-    texts."""
-    run = [k]
-    while run[-1] + 1 < len(spans) and joined(code, blank, spans[run[-1]][1], spans[run[-1] + 1][0]):
-        run.append(run[-1] + 1)
-    return [code[spans[j][0]:spans[j][1]] for j in run]
+def literal_runs(code, blank, br, spans):
+    """The runs of literals Go may fold into one constant, each a list of segments: a segment is the span indexes
+    joined hard, and neighbouring segments are joined soft. Every literal is in exactly one run, and a run starts
+    only at its first literal (linear time; fix pass 1, P3-5)."""
+    runs = []
+    for k in range(len(spans)):
+        kind = joint(code, blank, br, spans[k - 1][1], spans[k][0]) if k else None
+        if kind == "hard":
+            runs[-1][-1].append(k)
+        elif kind == "soft":
+            runs[-1].append([k])
+        else:
+            runs.append([[k]])
+    return runs
+
+
+def readings(segments):
+    """Every value a run may stand for, as flat lists: each union of neighbouring segments. The first
+    len(segments) are the ones that start at the first segment, the whole run last of them."""
+    out = []
+    for i in range(len(segments)):
+        acc = []
+        for seg in segments[i:]:
+            acc = acc + seg
+            out.append(acc)
+    return out
 
 
 def chain_value(raws):
-    """A run of literals as written (the raw texts joined) and as go decodes it."""
+    """A run of literals as written (the raw texts joined) and as Go decodes it."""
     return "".join(r[1:-1] for r in raws), "".join(go_literal_value(r) for r in raws)
 
 
-def judge_literal(rel, written, decoded):
-    """The literal rule on one value, judged both as written (so nothing the rule refused before is let through)
-    and as go decodes it (an escape such as \\x43 for C must not hide a path). The allow list names literals as
-    written, exact match only."""
-    if written in LITERAL_OK:
-        return
-    for lit in (written, decoded):
-        if lit in LITERAL_OK:
-            continue
-        if lit.startswith(UNC_FORMAT_OK):
-            lit = lit[len(UNC_FORMAT_OK):]
-        if BAD_LITERAL.search(lit):
+def judge_literal(rel, written, decoded, interpreted):
+    """The literal rule on one value (a literal or a run of them), judged both as written (the rule as it stood, so
+    nothing it refused is let through) and as Go decodes it. The allow list names values as written, exact match
+    only: an allowed value is judged by BUILTIN_LITERAL alone, and its decoded value is spared the rest only when it
+    is the same text (fix pass 1, P3-6). The escape-format exemption UNC_FORMAT_OK is the source text of an escape: it
+    applies only to the written form of a value that starts with an interpreted literal ("..."), never to a raw
+    string or to a decoded value (fix pass 1, P2-6)."""
+    shown = written[len(UNC_FORMAT_OK):] if interpreted and written.startswith(UNC_FORMAT_OK) else written
+    allowed = written in LITERAL_OK
+    for lit, rule in ((shown, BUILTIN_LITERAL if allowed else BAD_LITERAL),
+                      (decoded, BUILTIN_LITERAL if allowed and decoded == written else BAD_LITERAL)):
+        if rule.search(lit):
             raise Refused("%s: path or name %r" % (rel, lit[:80]))
 
 
@@ -745,48 +836,234 @@ def call_args(blank, i):
 # What may stand in a path argument before its first literal for that literal to lead the path: parentheses and
 # names, so the literal is the argument itself, inside parentheses, or the first argument of a call
 # (filepath.Join("/", x), string("/x"), fmt.Sprintf("/%s", x)). A + or a comma before it means something else leads.
+# A run whose value is empty never leads: the next run leads if only a comma or a + stands between (fix pass 1,
+# P2-2: filepath.Join("", "/x") is "/x").
 HEAD_PREFIX = re.compile(r"[\s()\w.]*")
+HEAD_NEXT = re.compile(r"[\s()]*[,+][\s()\w.]*")
 ROOTED = re.compile(r"^[\\/]|^[A-Za-z]:")
+# A ".." part of a path (fix pass 1, P2-3), with either separator; a part of dots and spaces counts too (Windows
+# drops trailing dots and spaces from a name, so ".. " is "..").
+DOTDOT = re.compile(r"(?:^|(?<=[\\/]))\.\.[. ]*(?=[\\/]|$)")
+# Go ends a statement at a line end after a name (fix pass 1, P1-1): os.ReadFile, a newline, then ( is a value and a
+# parenthesised expression, not a call. Comments are gone by now (one holding a newline reads as a newline).
+SPACE_INLINE = re.compile(r"[ \t]*")
+# Two literals of one + run with a call or a conversion between them that is not itself a run of literals
+# ("C" + string(58) + "/x", Muse P2-1): the gap is ) +, operands joined by +, then + and ( or T(.
+BETWEEN = re.compile(r"[\s)]*\+(?P<mid>.*?)\+(?:[\s(]|[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)?\s*\()*", re.S)
+# A name (not a selector) with one argument that holds a number (a conversion takes exactly one): string(58),
+# string(rune(47)), S(46) for type S string (Muse P2-1). A number inside [ ] is an index; one inside a string literal
+# is blanked.
+LOCAL_CALL = re.compile(r"(?<![\w.])[A-Za-z_]\w*\s*\(")
+NUMBER = re.compile(r"(?<![\w.])\d")
+INDEX = re.compile(r"\[[^\[\]]*\]")
 
 
-def check_file_calls(rel, code, blank, imports):
-    """The file-call rules (FILE_CALLS): a path that starts at a root or a drive, a write whose path starts with a
-    literal or holds "..", and a file call used as a value."""
-    spans = string_spans(code)
+def runs_in(code, spans, where, s, e):
+    """The literal runs inside the argument [s, e), each cut to the argument: [start, end, segments of raw texts]."""
+    out, prev, i = [], None, bisect.bisect_left(spans, (s,))
+    while i < len(spans) and spans[i][0] < e:
+        r, g = where[i]
+        raw = code[spans[i][0]:spans[i][1]]
+        if prev and prev[0] == r:
+            if prev[1] == g:
+                out[-1][2][-1].append(raw)
+            else:
+                out[-1][2].append([raw])
+            out[-1][1] = spans[i][1]
+        else:
+            out.append([spans[i][0], spans[i][1], [[raw]]])
+        prev = (r, g)
+        i += 1
+    return out
+
+
+def braced(blank, s, e, starts):
+    """Which of the positions starts (sorted, inside [s, e)) stand inside a { opened in [s, e): a function literal's
+    body or a composite literal's element, whose value can be the argument's own (Muse P1-1)."""
+    out, stack, opened, it = set(), [], 0, iter(starts)
+    nxt = next(it, None)
+    for i in range(s, e):
+        while nxt is not None and nxt <= i:
+            if opened:
+                out.add(nxt)
+            nxt = next(it, None)
+        c = blank[i]
+        if c in "([{":
+            stack.append(c)
+            opened += c == "{"
+        elif c in ")]}" and stack:
+            opened -= stack.pop() == "{"
+    return out
+
+
+def call_between(blank, a, b):
+    """Whether the gap [a, b) between two literals is a + run with a call or a conversion in it: the middle is
+    operands joined by + (names, selectors, index and call brackets) and holds a ( at its own level. A ) that closes
+    a group opened before the first literal, and a ( still open at the second, keep the run: ("C" + f(x)) + "/x"
+    and "C" + (f(x) + "/x") are both one + run."""
+    m = BETWEEN.fullmatch(blank, a, b)
+    if not m:
+        return False
+    depth, call = 0, False
+    for c in m.group("mid"):
+        if c in "([":
+            call = call or (c == "(" and depth == 0)
+            depth += 1
+        elif c in ")]":
+            depth = max(depth - 1, 0)
+        elif depth == 0 and not (c.isalnum() or c in "_.+" or c.isspace()):
+            return False
+    return call
+
+
+def sliced(blank, br, end):
+    """Whether the literal run ending at end is sliced or indexed ("x/etc"[1:]), through grouping parentheses."""
+    partner, comma = br
+    i = end
+    while i < len(blank) and (blank[i].isspace() or blank[i] == ")"):
+        if blank[i] == ")" and (i not in partner or paren_kind(blank, partner[i], comma) != "group"):
+            return False
+        i += 1
+    return i < len(blank) and blank[i] == "["
+
+
+def most_dotdots(segs):
+    """The most ".." parts the run may hold: each cut is a conversion (folded) or a call (a break), so the run is some
+    split of its segments into neighbouring unions, and this is the most over every split."""
+    best = [0] * (len(segs) + 1)
+    for j in range(1, len(segs) + 1):
+        best[j] = max(best[i] + len(DOTDOT.findall(chain_value(sum(segs[i:j], []))[1])) for i in range(j))
+    return best[-1]
+
+
+def check_path_arg(rel, what, code, blank, br, spans, where, s, e, write):
+    """The rules on one path argument [s, e) of a file call. The gate reads only string literals there, so it refuses
+    a rune literal, a number passed to a local name (a conversion), a call or conversion between the literals of a
+    + run, and a sliced literal; a literal inside a function or composite literal may be the path itself. Then: a
+    write not led by a literal; a lead value not at a root or a drive; no literal that is only a drive; a write with
+    no ".."; and no more ".." parts than the file's folder is deep below the worktree root (go test runs in the
+    package folder)."""
+    arg = blank[s:e]
+    if "'" in arg:
+        raise Refused("%s: a rune literal in a %s path (the gate reads only string literals there)" % (rel, what))
+    partner, comma = br
+    for m in LOCAL_CALL.finditer(blank, s, e):
+        k = m.end() - 1
+        inner = blank[k + 1:partner.get(k, k)]
+        if k not in comma and NUMBER.search(INDEX.sub("", INDEX.sub("", inner))):
+            raise Refused("%s: a number converted or passed to %s in a %s path (the gate reads only string literals "
+                          "there)" % (rel, m.group(0)[:-1].strip(), what))
+    runs = runs_in(code, spans, where, s, e)
+    i = bisect.bisect_left(spans, (s,))
+    while i + 1 < len(spans) and spans[i + 1][0] < e:
+        if where[i][0] != where[i + 1][0] and call_between(blank, spans[i][1], spans[i + 1][0]):
+            raise Refused("%s: a call or a conversion between the literals of a + run in a %s path (the gate cannot "
+                          "fold it)" % (rel, what))
+        i += 1
+    inner = braced(blank, s, e, [r[0] for r in runs])
+    for start, end, segs in runs:
+        if sliced(blank, br, end):
+            raise Refused("%s: a sliced or indexed literal in a %s path (the gate cannot read its value)" % (rel, what))
+        if start in inner:
+            for r in readings(segs):
+                v = chain_value(r)[1]
+                if ROOTED.match(v):
+                    raise Refused("%s: %s path %r starts at a root or a drive (inside a function or composite "
+                                  "literal)" % (rel, what, v[:80]))
+    pos, lead = s, HEAD_PREFIX
+    for start, end, segs in runs:
+        if not lead.fullmatch(blank, pos, start):
+            break
+        heads = [chain_value(r)[1] for r in readings(segs)[:len(segs)]]
+        for head in heads:
+            if ROOTED.match(head):
+                raise Refused("%s: %s path %r starts at a root or a drive (outside the worktree)"
+                              % (rel, what, head[:80]))
+        if heads[-1]:
+            break
+        pos, lead = end, HEAD_NEXT
+    if runs and write and HEAD_PREFIX.fullmatch(blank, s, runs[0][0]):
+        raise Refused("%s: %s writes to a literal path %r (a test writes only under t.TempDir(), for example "
+                      "filepath.Join(t.TempDir(), \"x\"))" % (rel, what, chain_value(sum(runs[0][2], []))[1][:80]))
+    for start, end, segs in runs:
+        if write and start in inner:
+            raise Refused("%s: %s writes to a literal path %r (inside a function or composite literal)"
+                          % (rel, what, chain_value(sum(segs, []))[1][:80]))
+    up = 0
+    for start, end, segs in runs:
+        values = [chain_value(r)[1] for r in readings(segs)]
+        for v in values:
+            if DRIVE_ONLY.match(v):
+                raise Refused("%s: %s path holds a drive alone %r (it names that drive's current folder)"
+                              % (rel, what, v))
+        if write:
+            for v in values:
+                if ".." in v:
+                    raise Refused("%s: %s writes to a path holding .. (%r)" % (rel, what, v[:80]))
+        up += most_dotdots(segs)
+    if up > rel.count("/"):
+        raise Refused("%s: %s path climbs %d folders up, above the worktree root (%s is %d below it)"
+                      % (rel, what, up, rel, rel.count("/")))
+
+
+def check_file_calls(rel, code, blank, imports, br, spans, runs):
+    """The file-call rules (FILE_CALLS: check_path_arg on each path argument, and no file call used as a value) and
+    the drive rule in Join calls (JOIN_CALLS, any argument)."""
+    where = {}
+    for r, run in enumerate(runs):
+        for g, seg in enumerate(run):
+            for k in seg:
+                where[k] = (r, g)
+    partner = br[0]
     for alias, imp in imports:
-        table = FILE_CALLS.get(imp)
-        if not table:
+        table, joins = FILE_CALLS.get(imp, {}), JOIN_CALLS.get(imp, set())
+        if not table and not joins:
             continue
         name = alias or imp.rsplit("/", 1)[-1]
         for m in re.finditer(r"\b%s\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)" % re.escape(name), blank):
             fn = m.group(1)
-            if fn not in table:
+            if fn not in table and fn not in joins:
                 continue
-            j = SPACE.match(blank, m.end()).end()
-            if j >= len(blank) or blank[j] != "(":
-                raise Refused("%s: %s.%s used as a value (a file call's path is read only where it is called)"
-                              % (rel, name, fn))
+            what = "%s.%s" % (name, fn)
+            j = SPACE_INLINE.match(blank, m.end()).end()
+            if fn in FILE_TYPES.get(imp, ()):
+                # A type: var d http.Dir and func f(d http.Dir) pass; a conversion is read like a call, also when the
+                # type is in parentheses ((http.Dir)("/")); a method expression (http.Dir.Open) takes a Dir as its
+                # first argument, so it is refused.
+                a, b = m.start(), j
+                while True:
+                    a2 = a - 1
+                    while a2 >= 0 and blank[a2].isspace():
+                        a2 -= 1
+                    if b < len(blank) and blank[b] == ")" and a2 >= 0 and blank[a2] == "(" and partner.get(b) == a2:
+                        a, b = a2, SPACE_INLINE.match(blank, b + 1).end()
+                        continue
+                    break
+                if b < len(blank) and blank[b] == ".":
+                    raise Refused("%s: a method expression on %s (its receiver is a path)" % (rel, what))
+                if b >= len(blank) or blank[b] != "(":
+                    continue
+                j = b
+            elif j >= len(blank) or blank[j] != "(":
+                if fn in joins:
+                    continue  # a Join used as a value is a known limit, like a path held in a name
+                raise Refused("%s: %s used as a value (a file call's path is read only where it is called)"
+                              % (rel, what))
             args = call_args(blank, j)
-            if args is None or len(args) <= max(table[fn]):
-                raise Refused("%s: a %s.%s call the gate cannot read" % (rel, name, fn))
+            if args is None or (fn in table and len(args) <= max(table[fn])):
+                raise Refused("%s: a %s call the gate cannot read" % (rel, what))
+            if fn in joins:
+                for s, e in args:
+                    for start, end, segs in runs_in(code, spans, where, s, e):
+                        for r in readings(segs):
+                            v = chain_value(r)[1]
+                            if DRIVE_ONLY.match(v):
+                                raise Refused("%s: %s holds a drive alone %r (it names that drive's current folder)"
+                                              % (rel, what, v))
+                continue
             write = fn in WRITE_CALLS.get(imp, ())
             for k in table[fn]:
-                s, e = args[k]
-                inside = [sp for sp in spans if s <= sp[0] and sp[1] <= e]
-                if inside and HEAD_PREFIX.fullmatch(blank, s, inside[0][0]):
-                    head = chain_value(chain_at(code, blank, inside, 0))[1]
-                    if ROOTED.match(head):
-                        raise Refused("%s: %s.%s path %r starts at a root or a drive (outside the worktree)"
-                                      % (rel, name, fn, head[:80]))
-                    if write:
-                        raise Refused("%s: %s.%s writes to a literal path %r (a test writes only under "
-                                      "t.TempDir(), for example filepath.Join(t.TempDir(), \"x\"))"
-                                      % (rel, name, fn, head[:80]))
-                if write:
-                    for q in range(len(inside)):
-                        part = chain_value(chain_at(code, blank, inside, q))[1]
-                        if ".." in part:
-                            raise Refused("%s: %s.%s writes to a path holding .. (%r)" % (rel, name, fn, part[:80]))
+                check_path_arg(rel, what, code, blank, br, spans, where, args[k][0], args[k][1], write)
 
 
 def check_go_file(path, rel):
@@ -840,12 +1117,23 @@ def check_go_file(path, rel):
     # refused (MethodByName or a Method(i).Name compare); t.Run("Setenv works") and removed-code tests such as
     # MethodByName("OldMethod") pass. Literals joined by + ("Set" + "env") are one constant and judged joined; a name
     # built at run time (strings.Join) or a method chosen by index is a known limit (README), and t.Chdir is not
-    # ruled at all.
+    # ruled at all. The same holds for "UnsafePointer" and "UnsafeAddr" (RULED_NAMES), and a literal naming a testing
+    # flag that writes a file (flag.Set("test.cpuprofile", p) in TestMain) is refused.
     spans = string_spans(code)
-    chains = [c for c in (chain_at(code, blank, spans, k) for k in range(len(spans))) if len(c) > 1]
-    for raws in [[raw] for raw in literals] + chains:
-        if chain_value(raws)[1].strip() == "Setenv":
-            raise Refused("%s: the literal %s names a method the gate rules" % (rel, "+".join(raws)[:20]))
+    br = brackets(blank)
+    runs = literal_runs(code, blank, br, spans)
+    joins = []
+    for run in runs:
+        if len(run) > SOFT_MAX + 1:
+            raise Refused("%s: a run of literals with more than %d conversions or calls between its parts (the gate "
+                          "judges every way it may fold)" % (rel, SOFT_MAX))
+        joins.extend(r for r in readings([[code[spans[k][0]:spans[k][1]] for k in seg] for seg in run]) if len(r) > 1)
+    for raws in [[raw] for raw in literals] + joins:
+        value = chain_value(raws)[1]
+        if value.strip() in RULED_NAMES:
+            raise Refused("%s: the literal %s names a method the gate rules" % (rel, "+".join(raws)[:40]))
+        if TEST_FLAG_FILE.search(value):
+            raise Refused("%s: the literal %s names a testing flag that writes a file" % (rel, "+".join(raws)[:40]))
     m = UNSAFE_IDENTS.search(blank)
     if m:
         raise Refused("%s: %s (raw memory without an unsafe import)" % (rel, m.group(0)))
@@ -877,9 +1165,9 @@ def check_go_file(path, rel):
             raise Refused("%s: t declared with := or var next to a Setenv (it would stand in for the test's t)" % rel)
     # Each literal is judged both as written and as go decodes it, and so is each run of literals joined by +
     # ("C:" + `\x`), which go folds into one constant.
-    for raws in [[raw] for raw in literals] + chains:
-        judge_literal(rel, *chain_value(raws))
-    check_file_calls(rel, code, blank, imports_of(code))
+    for raws in [[raw] for raw in literals] + joins:
+        judge_literal(rel, *chain_value(raws), raws[0][0] == '"')
+    check_file_calls(rel, code, blank, imports_of(code), br, spans, runs)
 
 
 # The gate sees the worktree through git, so git's own view must be trustworthy and complete. The worktree's .git
