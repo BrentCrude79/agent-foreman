@@ -110,6 +110,13 @@ pins). A job is claimed with an atomic `mkdir` in `claims/` before it moves to `
 let two runners win on Windows; `running/<job>.agent` names the claiming agent, and a restarting runner puts back only
 its own running jobs.
 
+Every runner on one queue must use the same `DRAFTS_AGENTS` list in the same order (the first listed agent owns an id
+holding two pins). Agent names should not contain each other in a way that confuses the pin pattern: the pin is
+`-<agent>-` with the dashes, so agents `b` and `bb` are fine (`-b-` does not match `-bb-`). A claim folder older than
+30 minutes counts as left by a dead runner, so the machines' clocks must agree within that. The runner lock holds
+`hostname pid`; a lock from another machine is never removed automatically (the runner prints the `rm -rf` to run by
+hand once that runner is gone, and exits 9).
+
 ## Continuations, top-up, combine
 
 A job that runs out of turns is queued again as `<root>-k<n>`, up to `CONT_MAX=2` links, so the model continues in

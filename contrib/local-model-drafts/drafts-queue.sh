@@ -9,7 +9,7 @@
 # environment wins. Environment (tests / dry run): DRAFTS_ROOT DRAFTS_RUNS DRAFTS_BRIEFS DRAFTS_RUN DRAFTS_GATE
 # DRAFTS_GRADE DRAFTS_TOPUP DRAFTS_COMBINE DRAFTS_NOW(HHMM) DRAFTS_EPOCH DRAFTS_POLL DRAFTS_RETRY DRAFTS_MAXLOOPS
 # DRAFTS_HEAVY DRAFTS_GATE_LOG DRAFTS_PYTHON DRAFTS_REPO PEAK_LEAD_MIN. Two runners on one queue: DRAFTS_AGENT
-# DRAFTS_FIRST DRAFTS_AGENTS (see drafts.env.example).
+# DRAFTS_FIRST DRAFTS_AGENTS (see drafts.env.example). Tests only: DRAFTS_LOCK_WAIT DRAFTS_HOSTNAME (runner lock).
 set -u
 T=${DRAFTS_TOOLS:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}   # DRAFTS_TOOLS: tests only
 . "$T/drafts-env.sh" || exit 2
@@ -155,23 +155,69 @@ is_pinned_to() { [ "$(pin_owner "$1")" = "$2" ]; }   # $1 id, $2 agent (never em
 # The marker records the claiming agent beside the claimed job, so a later startup can tell its own running/ jobs from
 # another runner's without trusting a foreign pid.
 claim_job() { # $1 = file name
-  local f=$1 cm=$QROOT/claims/$1
+  local f=$1 mk=$QROOT/running/$1.agent
+  claim_take "$f" || return 1
+  if [ ! -f "$QROOT/pending/$f" ]; then claim_drop "$f"; return 1; fi
+  # The marker must be on disk before the job moves: a job in running/ is never left unmarked.
+  if ! echo "$AGENT" 2>/dev/null > "$mk"; then
+    rm -f "$mk" 2>/dev/null; claim_drop "$f"
+    fq_log "could not write the agent marker for $f; not claimed"
+    return 1
+  fi
+  mv "$QROOT/pending/$f" "$QROOT/running/$f" 2>/dev/null || { rm -f "$mk" 2>/dev/null; claim_drop "$f"; return 1; }
+  claim_drop "$f"
+  return 0
+}
+
+# The claim folder. A claim folder older than CLAIM_STALE_MIN minutes was left by a runner that died in the middle
+# of a claim. The machines' clocks are assumed to agree within that (a skew larger than 30 minutes would make fresh
+# claims look stale). A stale folder is never removed with rmdir: two runners that both saw it stale could each
+# remove it, the later one deleting the earlier one's fresh claim. It is renamed to a unique name instead; one
+# rename wins, and only the winner removes it and goes on to mkdir (a loser returns 1). The folder holds an owner
+# file (agent name and a nonce); the remover reads the nonce first and checks it, and the age, once more right
+# before the rename, so a folder another runner has just replaced is left alone.
+CLAIM_STALE_MIN=30
+CLAIM_NONCE=""
+claim_take() { # $1 = file name; 0 = this runner now holds the claim folder, 1 = it does not
+  local cm=$QROOT/claims/$1 n1 gone
   mkdir -p "$QROOT/claims"
-  # A claim folder older than 5 minutes was left by a runner that died in the middle of a claim.
-  if [ -d "$cm" ] && [ -n "$(find "$cm" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then rmdir "$cm" 2>/dev/null; fi
+  if [ -d "$cm" ]; then
+    n1=$(cat "$cm/owner" 2>/dev/null)
+    [ -n "$(find "$cm" -maxdepth 0 -mmin +$CLAIM_STALE_MIN 2>/dev/null)" ] || return 1
+    # Immediately before the rename: still the same claim (same nonce) and still stale?
+    [ "$(cat "$cm/owner" 2>/dev/null)" = "$n1" ] || return 1
+    [ -n "$(find "$cm" -maxdepth 0 -mmin +$CLAIM_STALE_MIN 2>/dev/null)" ] || return 1
+    gone=$cm.stale.$$.$RANDOM
+    mv "$cm" "$gone" 2>/dev/null || return 1   # a loser: another runner renamed it first
+    rm -rf "$gone"
+  fi
   mkdir "$cm" 2>/dev/null || return 1
-  if [ ! -f "$QROOT/pending/$f" ]; then rmdir "$cm" 2>/dev/null; return 1; fi
-  echo "$AGENT" > "$QROOT/running/$f.agent"
-  mv "$QROOT/pending/$f" "$QROOT/running/$f" 2>/dev/null || { rm -f "$QROOT/running/$f.agent"; rmdir "$cm" 2>/dev/null; return 1; }
+  CLAIM_NONCE="${BASHPID:-$$}-$RANDOM-$RANDOM-$(date +%s)"
+  if echo "$AGENT $CLAIM_NONCE" 2>/dev/null > "$cm/owner"; then return 0; fi
+  rm -f "$cm/owner"; rmdir "$cm" 2>/dev/null
+  return 1
+}
+
+# Give the claim folder back, only while it still holds this runner's nonce (never another runner's claim).
+claim_drop() { # $1 = file name
+  local cm=$QROOT/claims/$1
+  [ "$(cat "$cm/owner" 2>/dev/null)" = "$AGENT $CLAIM_NONCE" ] || return 0
+  rm -f "$cm/owner"
   rmdir "$cm" 2>/dev/null
+  # (a claim another runner has taken over, because this one went stale, is left alone)
   return 0
 }
 
 # Put a running job back in pending. The marker goes first: once the job is in pending/ another runner may claim
-# it and write its own marker, which this runner must not delete.
+# it and write its own marker, which this runner must not delete. If the move fails the job is still in running/,
+# so the marker (this agent's) goes back: a job is never left in running/ unmarked.
 requeue_job() { # $1 = file name
-  rm -f "$QROOT/running/$1.agent"
-  mv "$QROOT/running/$1" "$QROOT/pending/$1"
+  local mk=$QROOT/running/$1.agent
+  rm -f "$mk"
+  if mv "$QROOT/running/$1" "$QROOT/pending/$1" 2>/dev/null; then return 0; fi
+  echo "$AGENT" 2>/dev/null > "$mk"
+  fq_log "could not move $1 back to pending/; it stays in running/ with its marker"
+  return 1
 }
 
 # Jobs a crashed runner left in running/ go back to pending, but only this agent's own: a running/<job>.agent
@@ -181,8 +227,15 @@ recover_running() {
   local f owner
   for f in "$QROOT/running/"*.job; do
     [ -f "$f" ] || continue
-    owner=$(cat "$f.agent" 2>/dev/null || true)
-    [ -n "$owner" ] || owner=main
+    if [ -f "$f.agent" ]; then
+      # CR, spaces and tabs are stripped before the compare. A marker that exists but is empty is nobody's: it may be
+      # a runner's write in progress, so the job is left alone (only a missing marker means main).
+      owner=$(head -n 1 "$f.agent" 2>/dev/null | tr -d '[:space:]')
+      if [ -z "$owner" ]; then fq_log "running/$(basename "$f") has an empty agent marker; left alone"; continue; fi
+    else
+      owner=main
+    fi
+    [ -n "$owner" ] || continue
     [ "$owner" = "$AGENT" ] || continue
     fq_log "recovered $(basename "$f") from running/"
     requeue_job "$(basename "$f")"
@@ -272,12 +325,37 @@ parse_job() {  # $1 = path, $2 = file name
   return 0
 }
 
+# Hold a job. A job held from running/ takes its claim marker with it (and gets it back if the move fails: a job is
+# never left in running/ unmarked). A job held from pending/ has no marker of its own: running/<name>.agent may
+# belong to another runner that has just claimed a job of the same name, so it is never touched there.
 hold_file() {  # $1 = path in pending/running, $2 = reason, $3 = id
-  local base; base=$(basename "$1")
-  rm -f "$QROOT/running/$base.agent"   # the job leaves running/, so its claim marker goes with it
+  local base mk=""; base=$(basename "$1")
+  case $1 in "$QROOT/running/"*) mk=$QROOT/running/$base.agent ;; esac
+  [ -z "$mk" ] || rm -f "$mk"
   mkdir -p "$RUNS/$3"; echo "$2" > "$RUNS/$3/reason.txt"
-  mv "$1" "$QROOT/held/$base"
+  if ! mv "$1" "$QROOT/held/$base" 2>/dev/null; then
+    [ -z "$mk" ] || echo "$AGENT" 2>/dev/null > "$mk"
+    fq_log "could not move $base to held/ ($2); left where it was"
+    return 1
+  fi
   fq_log "held $3: $2"
+}
+
+# Hold a job that is still in pending/: only if the file is still there (another runner may have claimed it
+# meanwhile), and only while this runner holds the job's claim folder (the same helper as claim_job). $3 is the
+# id, or empty for a malformed line (it has no run folder).
+hold_pending() {  # $1 = file name, $2 = reason, $3 = id or empty
+  local f=$1 p=$QROOT/pending/$1
+  [ -f "$p" ] || return 1
+  claim_take "$f" || return 1
+  if [ -f "$p" ]; then
+    if [ -n "$3" ]; then hold_file "$p" "$2" "$3"
+    elif mv "$p" "$QROOT/held/$f" 2>/dev/null; then fq_log "held $f: $2"
+    else fq_log "could not move $f to held/ ($2); left in pending"
+    fi
+  fi
+  claim_drop "$f"
+  return 0
 }
 
 cover_json_for() { echo "$RUNS/$1/cover.json"; }
@@ -296,19 +374,22 @@ pick_job() {
       if is_pinned_to "$fid" "$_a"; then _pinned=1; break; fi
     done
     [ "$_pinned" = 1 ] && continue
-    p=$QROOT/pending/$f
+    p=$QROOT/pending/$f; [ -f "$p" ] || continue   # another runner may have taken it since the listing
     if ! parse_job "$p" "$f"; then
-      mkdir -p "$RUNS/bad"; fq_log "held $f: malformed job file"
-      mv "$p" "$QROOT/held/$f"; continue
+      hold_pending "$f" "malformed job file" ""; continue
+      # (held, or left in pending when another runner holds its claim folder)
     fi
     if [ "$GATE_NIGHT" = 0 ] && [ "$GATE_AWAY" = 0 ] && heavy_grading "$J_kind" "$J_pkg"; then
       log_once "deferred heavy-package job(s) while the user is present and it is not night (first: $J_id)"
       continue
     fi
     case $J_kind in cover|testgap)
-      if [ ! -f "$(cover_json_for "$J_id")" ]; then hold_file "$p" "no coverage sweep at $RUNS/$J_id/cover.json" "$J_id"; continue; fi ;;
+      if [ ! -f "$(cover_json_for "$J_id")" ]; then hold_pending "$f" "no coverage sweep at $RUNS/$J_id/cover.json" "$J_id"; continue; fi ;;
     esac
-    [ -f "$BDIR/$J_brief" ] || { hold_file "$p" "brief $J_brief is gone" "$J_id"; continue; }
+    [ -f "$BDIR/$J_brief" ] || { hold_pending "$f" "brief $J_brief is gone" "$J_id"; continue; }
+    # Claim it here: a job that cannot be claimed (another runner holds its claim folder) is skipped and the next one
+    # tried; when none can be claimed pick_job fails and the main loop sleeps POLL like an empty queue.
+    claim_job "$f" || { fq_log "could not claim $f; trying the next job"; continue; }
     PICK=$f; return 0
   done < <(lane_order)
   return 1
@@ -340,7 +421,7 @@ run_one() {  # $1 = file name (already parsed: J_*)
   local REPO REPO_WIN; REPO=$(repo_path "$repo"); REPO_WIN=$(repo_win "$repo")
   local RD=$RUNS/$id L
   mkdir -p "$RD"; L=$RD/$id.log
-  claim_job "$f" || { fq_log "could not claim $f"; return; }
+  # (pick_job claimed the job already: a job that cannot be claimed is never handed to run_one)
   fq_cleanup_wt "$id"
   local g0; g0=$(gatelines)
   local _agent_suf=""; [ "$AGENT" != main ] && _agent_suf=" agent $AGENT"
@@ -607,15 +688,58 @@ cmd_combine() {
   return 0
 }
 
+# The runner lock folder holds a pid file "hostname pid". A second runner that finds the lock waits up to LOCK_WAIT
+# seconds (re-reading each second) while the pid file is missing or empty, because the first runner may be in its
+# first instant, between mkdir and the write. It then steals the lock only when the host is this machine's and the pid
+# is dead (or the pid file stayed empty); a lock from another host, or one it cannot read, is never stolen. The steal
+# is a rename to a unique name, so two runners cannot both remove-and-recreate it.
+LOCK_WAIT=${DRAFTS_LOCK_WAIT:-5}   # DRAFTS_LOCK_WAIT: tests only
+case $LOCK_WAIT in ''|*[!0-9]*) LOCK_WAIT=5 ;; esac
+lock_host() {
+  local h=${DRAFTS_HOSTNAME:-}   # DRAFTS_HOSTNAME: tests only
+  [ -n "$h" ] || h=$(hostname 2>/dev/null)
+  [ -n "$h" ] || h=unknown
+  printf '%s' "$h" | tr -d '[:space:]'
+}
+lock_pid_line() { head -n 1 "$1/pid" 2>/dev/null | tr -d '\r'; }   # $1 = lock folder
+steal_runner_lock() {  # $1 = lock folder that exists; exits 9 unless it was stale and is now this runner's new folder
+  local lock=$1 host content="" ohost="" opid="" rest="" i=0 gone
+  host=$(lock_host)
+  while :; do
+    content=$(lock_pid_line "$lock")
+    [ -n "${content//[[:space:]]/}" ] && break
+    [ "$i" -ge "$LOCK_WAIT" ] && break
+    sleep 1; i=$((i + 1))
+  done
+  if [ -z "${content//[[:space:]]/}" ]; then
+    fq_log "runner lock $lock has no pid after ${LOCK_WAIT}s; treated as stale"
+  else
+    read -r ohost opid rest <<< "$content"
+    case $opid in ''|*[!0-9]*) opid="" ;; esac
+    if [ -z "$opid" ] || [ -n "$rest" ] || [ "$ohost" != "$host" ]; then
+      echo "runner lock $lock is held by '$content' (host and pid): not this machine ($host), or not a pid. It is never removed automatically. If that runner is gone, remove it by hand: rm -rf '$lock'"
+      exit 9
+    fi
+    if kill -0 "$opid" 2>/dev/null; then echo "another runner is alive (pid $opid on $host); refusing"; exit 9; fi
+    fq_log "stale runner lock (pid $opid is dead) removed"
+  fi
+  [ "$(lock_pid_line "$lock")" = "$content" ] || { echo "runner lock $lock changed while it was checked; refusing"; exit 9; }
+  gone=$lock.stale.$$.$RANDOM
+  mv "$lock" "$gone" 2>/dev/null || { echo "another runner took the stale lock $lock first; refusing"; exit 9; }
+  rm -rf "$gone"
+  mkdir "$lock" 2>/dev/null || { echo "another runner made the lock $lock first; refusing"; exit 9; }
+}
+
 cmd_run() {
-  local lock=$QROOT/runner.lock opid
+  local lock=$QROOT/runner.lock
   [ "$AGENT" = main ] || lock=$QROOT/runner-$AGENT.lock
   if ! mkdir "$lock" 2>/dev/null; then
-    opid=$(cat "$lock/pid" 2>/dev/null)
-    if [ -n "$opid" ] && kill -0 "$opid" 2>/dev/null; then echo "another runner is alive (pid $opid); refusing"; exit 9; fi
-    fq_log "stale runner lock (pid ${opid:-?}) removed"; rm -rf "$lock"; mkdir "$lock" || exit 9
+    steal_runner_lock "$lock"
+    # steal_runner_lock exits 9 unless the lock was this machine's and dead (or empty for good); when it returns,
+    # the stale one is gone and this runner has made the lock folder anew.
   fi
-  echo $$ > "$lock/pid"
+  # "host pid", written to a temp file and renamed, so the pid file is never seen half-written.
+  echo "$(lock_host) $$" > "$lock/pid.$$" && mv "$lock/pid.$$" "$lock/pid" || { echo "cannot write the runner lock in $lock"; exit 9; }
   # The value is put in now: lock is local, and the EXIT trap runs after this function has returned.
   trap "rm -rf '$lock'" EXIT
   # Jobs a crashed runner left in running/ go back to pending, this agent's own only (recover_running).

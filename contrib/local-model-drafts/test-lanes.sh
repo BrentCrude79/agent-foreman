@@ -47,10 +47,11 @@ drun() {
   DRAFTS_AGENT=$1 bash "$SRC" run --dry-run > "$S/$2.out" 2>&1
 }
 # ---- functions loaded the way test-topup-zero.sh loads them ----
-eval "$(sed -n '/^lane_class() {/,/^}/p; /^lane_order() {/,/^}/p; /^pick_job() {/,/^}/p; /^parse_job() {/,/^}/p; /^gate_check() {/,/^}/p; /^hold_file() {/,/^}/p; /^claim_job() {/,/^}/p; /^recover_running() {/,/^}/p; /^pin_owner() {/,/^}/p; /^requeue_job() {/,/^}/p' "$SRC")"
-eval "$(sed -n '/^pending_names() /p; /^is_pinned_to() /p; /^cover_json_for() /p; /^is_heavy_pkg() /p; /^heavy_grading() /p; /^log_once() /p' "$SRC")"
+eval "$(sed -n '/^lane_class() {/,/^}/p; /^lane_order() {/,/^}/p; /^pick_job() {/,/^}/p; /^parse_job() {/,/^}/p; /^gate_check() {/,/^}/p; /^hold_file() {/,/^}/p; /^claim_job() {/,/^}/p; /^recover_running() {/,/^}/p; /^pin_owner() {/,/^}/p; /^requeue_job() {/,/^}/p; /^claim_take() {/,/^}/p; /^claim_drop() {/,/^}/p; /^hold_pending() {/,/^}/p' "$SRC")"
+eval "$(sed -n '/^pending_names() /p; /^is_pinned_to() /p; /^cover_json_for() /p; /^is_heavy_pkg() /p; /^heavy_grading() /p; /^log_once() /p; /^CLAIM_STALE_MIN=/p; /^CLAIM_NONCE=/p' "$SRC")"
+CLAIM_STALE_MIN=${CLAIM_STALE_MIN-}; CLAIM_NONCE=${CLAIM_NONCE-}   # set by the lines above; empty only on a runner that lacks them (tests then fail, not abort)
 type lane_class lane_order pick_job gate_check claim_job recover_running requeue_job is_pinned_to pin_owner > /dev/null 2>&1 || { echo "FAIL: a function under test (lane_class ... pin_owner) was not found in $SRC"; exit 1; }
-QROOT=$S/qunit; BDIR=$S/bunit; LOGFILE=$S/unit.log; LASTMSG=""
+QROOT=$S/qunit; BDIR=$S/bunit; LOGFILE=$S/unit.log; LASTMSG=""; RUNS=$S/runsunit
 WAIT=$S/wait-window.ps1   # gate_check reads $WAIT when DRAFTS_GATE is unset; set -u would abort on it
 fq_log() { echo "$*" | tee -a "$LOGFILE"; }   # like drafts-lib.sh: the line also goes to stdout, so a leak into a captured value shows
 DEFAULT_REPO=main; PKG_ROOTS="internal|cmd"; HEAVY_PKGS=""; GATE_NIGHT=1; GATE_AWAY=1
@@ -163,6 +164,7 @@ pick_job && [ "$PICK" = "1-0-20261201120002-mal-plain.job" ] && ok || bad "pick_
 resetq; AGENT=b; FIRST="S1 S2 S3"; AGENTS="b c"; PICK=""
 mkjob 1-0-20261201120001 x-b-c-1 b-first.md "Grade: S1"
 pick_job && [ "$PICK" = "1-0-20261201120001-x-b-c-1.job" ] && ok || bad "first-listed b did not take x-b-c-1: PICK=$PICK"
+requeue_job 1-0-20261201120001-x-b-c-1.job   # pick_job claims, so b's pick moved it to running/; back to pending for c's check
 AGENT=c; PICK=""; if pick_job; then bad "c took x-b-c-1, first-listed b's job"; else [ -z "$PICK" ] && ok || bad "c pick left PICK set"; fi
 # pick_job follows lane_order: with FIRST S2 S3 the S2 job goes before the earlier S1 job
 resetq; AGENT=b; FIRST="S2 S3"; AGENTS="b c"; PICK=""
@@ -202,12 +204,12 @@ for round in $(seq 1 40); do
   [ ! -f "$QROOT/pending/race1.job" ] && [ -z "$(ls "$QROOT/claims" 2>/dev/null)" ] || claim_ok=0
 done
 [ $claim_ok = 1 ] && ok || bad "claim race: exactly one winner per round"
-# claim_job: a claim folder another runner holds blocks the claim; one older than 5 minutes is cleared
+# claim_job: a claim folder another runner holds blocks the claim; one older than 30 minutes is cleared
 rm -rf "$QROOT/pending" "$QROOT/running" "$QROOT/claims"; mkdir -p "$QROOT/pending" "$QROOT/running" "$QROOT/claims"
 echo "x" > "$QROOT/pending/held1.job"; mkdir "$QROOT/claims/held1.job"
 if claim_job held1.job; then bad "claim_job took a job whose claim folder is held"
 else [ -f "$QROOT/pending/held1.job" ] && [ ! -f "$QROOT/running/held1.job.agent" ] && ok || bad "a refused claim moved the job or left a marker"; fi
-touch -d '10 minutes ago' "$QROOT/claims/held1.job"
+touch -d '40 minutes ago' "$QROOT/claims/held1.job"
 claim_job held1.job && [ -f "$QROOT/running/held1.job" ] && ok || bad "claim_job did not clear a stale claim folder"
 [ ! -d "$QROOT/claims/held1.job" ] && ok || bad "claim folder left behind after a claim"
 # a late loser (the job already left pending/) must not touch the winner's marker
@@ -223,6 +225,125 @@ AGENT=main; recover_running > /dev/null
 requeue_job held1.job
 [ -f "$QROOT/pending/held1.job" ] && [ ! -f "$QROOT/running/held1.job.agent" ] && ok || bad "requeue_job left the marker behind"
 AGENT=b
+# ---- finishing fixes (G1 stale claim, G2 pending-side hold, G3 claim fail, G4 checked writes, G5 markers) ----
+freshq() { rm -rf "$QROOT/pending" "$QROOT/running" "$QROOT/claims" "$QROOT/held"; mkdir -p "$QROOT/pending" "$QROOT/running" "$QROOT/held" "$QROOT/claims"; : > "$LOGFILE"; }
+# G1: a claim folder 10 minutes old is not stale (the limit is 30 minutes; clocks of two machines may differ)
+freshq; AGENT=b
+echo "x" > "$QROOT/pending/s1.job"; mkdir "$QROOT/claims/s1.job"; touch -d '10 minutes ago' "$QROOT/claims/s1.job"
+if claim_job s1.job > /dev/null; then bad "G1: a claim folder 10 minutes old was cleared (the stale age is 30 minutes)"
+else [ -f "$QROOT/pending/s1.job" ] && [ -d "$QROOT/claims/s1.job" ] && ok || bad "G1: a fresh claim folder was removed or the job moved"; fi
+# G1: a stale folder that holds an owner file is renamed away and the claim goes on; no rename leftovers
+freshq; AGENT=b
+echo "x" > "$QROOT/pending/s2.job"; mkdir "$QROOT/claims/s2.job"; echo "c oldnonce" > "$QROOT/claims/s2.job/owner"; touch -d '40 minutes ago' "$QROOT/claims/s2.job"
+claim_job s2.job > /dev/null && [ -f "$QROOT/running/s2.job" ] && [ "$(cat "$QROOT/running/s2.job.agent")" = b ] && [ -z "$(ls "$QROOT/claims")" ] && ok || bad "G1: a stale claim folder with an owner file was not cleared by the rename, or left something behind: $(ls "$QROOT/claims")"
+# G1: the owner file holds the agent and a nonce; claim_drop gives back only its own claim
+freshq; AGENT=b
+claim_take o1.job && grep -Eq '^b [0-9]+-[0-9]+-[0-9]+-[0-9]+$' "$QROOT/claims/o1.job/owner" 2>/dev/null && ok || bad "G1: the claim folder has no owner file with the agent and a nonce: $(cat "$QROOT/claims/o1.job/owner" 2>/dev/null)"
+claim_drop o1.job; [ ! -d "$QROOT/claims/o1.job" ] && ok || bad "G1: claim_drop left its own claim folder"
+claim_take o2.job; echo "c othernonce" > "$QROOT/claims/o2.job/owner"; claim_drop o2.job
+[ -d "$QROOT/claims/o2.job" ] && [ "$(cat "$QROOT/claims/o2.job/owner")" = "c othernonce" ] && ok || bad "G1: claim_drop removed a claim that is not its own"
+# G1: race hooks. find is shadowed: its Nth call returns the real answer, then the claim folder is changed under the
+# caller, the way a second runner would between the caller's age check and its removal.
+HOOK_JOB=""; HOOK_NEW=""
+find() {
+  local out n
+  if [ -f "$S/findhook" ]; then
+    n=$(cat "$S/findhook")
+    if [ "$n" -gt 1 ]; then echo $((n - 1)) > "$S/findhook"; command find "$@"; return 0; fi
+    rm -f "$S/findhook"
+    out=$(command find "$@")
+    rm -rf "$QROOT/claims/$HOOK_JOB"
+    case $HOOK_NEW in
+      fresh) mkdir "$QROOT/claims/$HOOK_JOB" ;;
+      staleowner) mkdir "$QROOT/claims/$HOOK_JOB"; echo "d nonceB" > "$QROOT/claims/$HOOK_JOB/owner"; touch -d '40 minutes ago' "$QROOT/claims/$HOOK_JOB" ;;
+    esac
+    [ -z "$out" ] || echo "$out"
+    return 0
+  fi
+  command find "$@"
+}
+# (a) another runner replaced the stale folder with its fresh claim: it must survive, and this claim must fail
+freshq; AGENT=b; HOOK_JOB=r1.job; HOOK_NEW=fresh
+echo "x" > "$QROOT/pending/r1.job"; mkdir "$QROOT/claims/r1.job"; echo "c nonceA" > "$QROOT/claims/r1.job/owner"; touch -d '40 minutes ago' "$QROOT/claims/r1.job"
+echo 1 > "$S/findhook"
+if claim_job r1.job > /dev/null; then bad "G1: a claim folder replaced by another runner's fresh claim was removed and taken over"
+else [ -d "$QROOT/claims/r1.job" ] && [ -f "$QROOT/pending/r1.job" ] && [ ! -f "$QROOT/running/r1.job" ] && ok || bad "G1: after a replaced claim folder the job moved or the other claim is gone"; fi
+rm -f "$S/findhook"
+# (b) replaced by a folder that also looks stale but holds another nonce: only the nonce re-check tells them apart
+freshq; AGENT=b; HOOK_JOB=r2.job; HOOK_NEW=staleowner
+echo "x" > "$QROOT/pending/r2.job"; mkdir "$QROOT/claims/r2.job"; echo "c nonceA" > "$QROOT/claims/r2.job/owner"; touch -d '40 minutes ago' "$QROOT/claims/r2.job"
+echo 1 > "$S/findhook"
+if claim_job r2.job > /dev/null; then bad "G1: a claim folder with another nonce was removed (no nonce re-check)"
+else [ "$(cat "$QROOT/claims/r2.job/owner" 2>/dev/null)" = "d nonceB" ] && [ -f "$QROOT/pending/r2.job" ] && ok || bad "G1: the nonce re-check left the other claim damaged"; fi
+rm -f "$S/findhook"
+# (c) a loser: the folder is renamed away by someone else right before our rename; we must fail and not go on to mkdir
+freshq; AGENT=b; HOOK_JOB=r3.job; HOOK_NEW=gone
+echo "x" > "$QROOT/pending/r3.job"; mkdir "$QROOT/claims/r3.job"; echo "c nonceA" > "$QROOT/claims/r3.job/owner"; touch -d '40 minutes ago' "$QROOT/claims/r3.job"
+echo 2 > "$S/findhook"
+if claim_job r3.job > /dev/null; then bad "G1: the loser of the stale-claim rename went on to claim the job"
+else [ -f "$QROOT/pending/r3.job" ] && [ ! -d "$QROOT/claims/r3.job" ] && [ ! -f "$QROOT/running/r3.job" ] && ok || bad "G1: the loser of the rename left a claim folder or moved the job"; fi
+rm -f "$S/findhook"; unset -f find
+# G2: holding a PENDING job never deletes running/<name>.agent (another runner may hold a job of that name)
+freshq; AGENT=b
+echo "x" > "$QROOT/pending/g2.job"; echo "c" > "$QROOT/running/g2.job.agent"
+hold_file "$QROOT/pending/g2.job" "test reason" g2id > /dev/null
+[ -f "$QROOT/held/g2.job" ] && [ "$(cat "$QROOT/running/g2.job.agent" 2>/dev/null)" = c ] && ok || bad "G2: holding a pending job deleted another runner's marker"
+echo "x" > "$QROOT/running/g2b.job"; echo "b" > "$QROOT/running/g2b.job.agent"
+hold_file "$QROOT/running/g2b.job" "test reason" g2bid > /dev/null
+[ -f "$QROOT/held/g2b.job" ] && [ ! -f "$QROOT/running/g2b.job.agent" ] && ok || bad "G2: holding a running job left its marker"
+# G2: pick_job's pending-side holds (malformed, brief gone) take the claim folder around the move, and leave a job whose
+# claim folder another runner holds
+freshq; AGENT=b; AGENTS=""; FIRST="S1 S2 S3"; PICK=""
+echo "garbage" > "$QROOT/pending/1-0-20261201120001-mal-x.job"
+mkjob 1-0-20261201120002 gone-y b-gone-y.md "Grade: S1"; rm -f "$BDIR/b-gone-y.md"
+echo "c" > "$QROOT/running/1-0-20261201120002-gone-y.job.agent"
+mkdir "$QROOT/claims/1-0-20261201120001-mal-x.job" "$QROOT/claims/1-0-20261201120002-gone-y.job"
+pick_job > /dev/null
+[ -f "$QROOT/pending/1-0-20261201120001-mal-x.job" ] && [ -f "$QROOT/pending/1-0-20261201120002-gone-y.job" ] && [ -z "$(ls "$QROOT/held")" ] && ok || bad "G2: pending-side holds ignored the claim folder another runner holds"
+rmdir "$QROOT/claims/1-0-20261201120001-mal-x.job" "$QROOT/claims/1-0-20261201120002-gone-y.job"
+pick_job > /dev/null && bad "G2: pick_job picked a job when only holdable jobs were pending"
+[ -f "$QROOT/held/1-0-20261201120001-mal-x.job" ] && [ -f "$QROOT/held/1-0-20261201120002-gone-y.job" ] && [ -z "$(ls "$QROOT/claims")" ] && ok || bad "G2: pending-side holds did not hold the jobs or left a claim folder"
+[ "$(cat "$QROOT/running/1-0-20261201120002-gone-y.job.agent" 2>/dev/null)" = c ] && ok || bad "G2: a pending-side hold deleted another runner's marker"
+hold_pending nothere.job "r" "" > /dev/null && bad "G2: hold_pending of a job that is not in pending/ reported success"
+[ -z "$(ls "$QROOT/claims")" ] && ok || bad "G2: hold_pending of a missing job left a claim folder"
+# G3: a job whose claim fails is skipped, the next one is picked; with none claimable pick_job fails (the loop sleeps POLL)
+freshq; AGENT=b; AGENTS=""; FIRST="S1 S2 S3"; PICK=""
+mkjob 1-0-20261201120001 cl-a b-cl-a.md "Grade: S1"
+mkjob 1-0-20261201120002 cl-b b-cl-b.md "Grade: S1"
+mkdir "$QROOT/claims/1-0-20261201120001-cl-a.job"
+pick_job > /dev/null && [ "$PICK" = "1-0-20261201120002-cl-b.job" ] && [ -f "$QROOT/running/1-0-20261201120002-cl-b.job" ] && [ -f "$QROOT/pending/1-0-20261201120001-cl-a.job" ] && ok || bad "G3: pick_job did not skip the unclaimable job for the next one: PICK=$PICK"
+freshq; PICK=""
+mkjob 1-0-20261201120001 cl-c b-cl-c.md "Grade: S1"
+mkdir "$QROOT/claims/1-0-20261201120001-cl-c.job"
+if pick_job > /dev/null; then bad "G3: pick_job returned a job it could not claim: PICK=$PICK"; else [ -z "$PICK" ] && ok || bad "G3: PICK set though nothing was claimed"; fi
+# G4: a failed marker write aborts the claim (here the marker path is a folder, so the write fails)
+freshq; AGENT=b
+echo "x" > "$QROOT/pending/m1.job"; mkdir -p "$QROOT/running/m1.job.agent"
+if claim_job m1.job > /dev/null 2>&1; then bad "G4: claim_job went on although the marker write failed"
+else [ -f "$QROOT/pending/m1.job" ] && [ ! -f "$QROOT/running/m1.job" ] && [ -z "$(ls "$QROOT/claims")" ] && ok || bad "G4: a failed marker write left the job moved or the claim folder behind"; fi
+rmdir "$QROOT/running/m1.job.agent"
+# G4: a failed move puts the marker back (pending/ is gone, so requeue's mv fails; held/ is gone for hold_file)
+freshq; AGENT=b
+echo "x" > "$QROOT/running/q1.job"; echo "b" > "$QROOT/running/q1.job.agent"; rm -rf "$QROOT/pending"
+if requeue_job q1.job > /dev/null; then bad "G4: requeue_job reported success though the move failed"
+else [ -f "$QROOT/running/q1.job" ] && [ "$(cat "$QROOT/running/q1.job.agent" 2>/dev/null)" = b ] && ok || bad "G4: a failed requeue left the job in running/ without its marker"; fi
+mkdir -p "$QROOT/pending"
+echo "x" > "$QROOT/running/h1.job"; echo "b" > "$QROOT/running/h1.job.agent"; rm -rf "$QROOT/held"
+if hold_file "$QROOT/running/h1.job" "test reason" h1id > /dev/null; then bad "G4: hold_file reported success though the move failed"
+else [ -f "$QROOT/running/h1.job" ] && [ "$(cat "$QROOT/running/h1.job.agent" 2>/dev/null)" = b ] && ok || bad "G4: a failed hold left the job in running/ without its marker"; fi
+grep -q "could not move h1.job to held/" "$LOGFILE" && ok || bad "G4: a failed hold was not logged"
+mkdir -p "$QROOT/held"
+# G5: recover_running strips CR and spaces from the marker; an empty marker is nobody's (a missing one is main's)
+freshq; AGENT=b; AGENTS=""
+echo "x" > "$QROOT/running/ma.job"; printf 'b\r\n' > "$QROOT/running/ma.job.agent"
+echo "x" > "$QROOT/running/mb.job"; printf ' b \n' > "$QROOT/running/mb.job.agent"
+echo "x" > "$QROOT/running/me.job"; : > "$QROOT/running/me.job.agent"
+recover_running > /dev/null
+[ -f "$QROOT/pending/ma.job" ] && [ -f "$QROOT/pending/mb.job" ] && ok || bad "G5: a marker with CR or spaces was not read as the agent name"
+[ -f "$QROOT/running/me.job" ] && [ -f "$QROOT/running/me.job.agent" ] && ok || bad "G5: agent b recovered a job with an empty marker"
+grep -q "^running/me.job has an empty agent marker; left alone$" "$LOGFILE" && ok || bad "G5: the empty marker was not logged: $(cat "$LOGFILE")"
+AGENT=main; recover_running > /dev/null
+[ -f "$QROOT/running/me.job" ] && ok || bad "G5: main recovered a job with an empty marker (only a missing marker means main)"
 # status counts jobs, not their markers
 rm -rf "$S/q"; mkdir -p "$S/q/running"
 echo "x" > "$S/q/running/1-0-20261201120000-st1.job"; echo "b" > "$S/q/running/1-0-20261201120000-st1.job.agent"
@@ -267,5 +388,42 @@ wait $p1; rc1=$?; wait $p2; rc2=$?
 [ "$(grep -c '^.*start race1' "$S/q/queue.log")" = 1 ] && ok || bad "claim race: start lines for race1: $(grep -c 'start race1' "$S/q/queue.log" || true)"
 [ "$(ls "$S/q/done" | grep -c race1 || true)" = 1 ] && ok || bad "claim race: done jobs: $(ls "$S/q/done")"
 grep -q "another runner is alive" "$S/race-main.out" "$S/race-b.out" && bad "a runner was refused as a second runner" || ok
+# G3: the main loop sleeps POLL when no job can be claimed (it used to return at once and pick the same job again)
+rm -rf "$S/q" "$S/runs"; mkdir -p "$S/q/pending" "$S/q/claims"
+echo "cl1 logtriage b.md abcdef1 40 internal/a - - - -" > "$S/q/pending/1-0-20261201120000-cl1.job"
+mkdir "$S/q/claims/1-0-20261201120000-cl1.job"
+t0=$SECONDS
+DRAFTS_AGENT=main DRAFTS_POLL=1 DRAFTS_MAXLOOPS=3 bash "$SRC" run --dry-run > "$S/claimfail.out" 2>&1
+el=$((SECONDS - t0))
+[ $el -ge 2 ] && ok || bad "G3: three loops with an unclaimable job took ${el}s; the loop did not sleep POLL"
+grep -q "start cl1" "$S/q/queue.log" && bad "G3: a job whose claim folder another runner holds was started" || ok
+# G6: the runner lock. The pid file holds "hostname pid"; an empty or missing one is waited for, a live pid or another
+# host's lock is never stolen.
+sleep 30 & lp=$!
+lockq() { rm -rf "$S/q" "$S/runs"; mkdir -p "$S/q/runner.lock"; }
+lockq; : > "$S/q/runner.lock/pid"
+( sleep 1; echo "testhost $lp" > "$S/q/runner.lock/pid" ) 2>/dev/null &
+wp=$!
+DRAFTS_HOSTNAME=testhost bash "$SRC" run --dry-run > "$S/lock1.out" 2>&1; rc=$?
+wait $wp 2>/dev/null
+[ $rc = 9 ] && grep -q "another runner is alive" "$S/lock1.out" && [ -d "$S/q/runner.lock" ] && ok || bad "G6: a runner started while the pid file was still empty removed the live lock (rc $rc: $(head -c 200 "$S/lock1.out"))"
+lockq; echo "otherhost 1" > "$S/q/runner.lock/pid"
+DRAFTS_HOSTNAME=testhost bash "$SRC" run --dry-run > "$S/lock2.out" 2>&1; rc=$?
+[ $rc = 9 ] && grep -q "rm -rf" "$S/lock2.out" && [ "$(cat "$S/q/runner.lock/pid" 2>/dev/null)" = "otherhost 1" ] && ok || bad "G6: a lock from another host was stolen or refused without the by-hand hint (rc $rc: $(head -c 200 "$S/lock2.out"))"
+sleep 0 & dp=$!; wait $dp 2>/dev/null
+lockq; echo "testhost $dp" > "$S/q/runner.lock/pid"
+DRAFTS_HOSTNAME=testhost bash "$SRC" run --dry-run > "$S/lock3.out" 2>&1; rc=$?
+[ $rc -ne 9 ] && grep -q "stale runner lock" "$S/q/queue.log" && ok || bad "G6: a lock of this host with a dead pid was not taken over (rc $rc: $(head -c 200 "$S/lock3.out"))"
+lockq; : > "$S/q/runner.lock/pid"
+DRAFTS_HOSTNAME=testhost DRAFTS_LOCK_WAIT=1 bash "$SRC" run --dry-run > "$S/lock4.out" 2>&1; rc=$?
+[ $rc -ne 9 ] && grep -q "has no pid after 1s" "$S/q/queue.log" && ok || bad "G6: a pid file that stayed empty was not treated as stale after the wait (rc $rc: $(head -c 200 "$S/lock4.out"))"
+rm -rf "$S/q" "$S/runs"; mkdir -p "$S/q/pending"
+echo "lk1 logtriage b.md abcdef1 40 internal/a - - - -" > "$S/q/pending/1-0-20261201120000-lk1.job"
+DRAFTS_HOSTNAME=testhost DRAFTS_AGENT=main DRAFTS_RUN="$S/slowrun.sh" bash "$SRC" run --dry-run > "$S/lock5.out" 2>&1 &
+rp=$!
+for _i in $(seq 1 50); do [ -f "$S/q/runner.lock/pid" ] && break; sleep 0.1; done
+[ "$(cat "$S/q/runner.lock/pid" 2>/dev/null)" = "testhost $rp" ] && ok || bad "G6: the pid file is not 'hostname pid': $(cat "$S/q/runner.lock/pid" 2>/dev/null)"
+wait $rp 2>/dev/null
+kill $lp 2>/dev/null; wait $lp 2>/dev/null
 echo "test-lanes: $pass passed, $fail failed ($SRC)"
 [ $fail -eq 0 ]
