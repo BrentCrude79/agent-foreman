@@ -136,22 +136,65 @@ heavy_grading() { case $1 in cover|testgap|fixtest) is_heavy_pkg "$2" ;; *) retu
 
 pending_names() { ls "$QROOT/pending" 2>/dev/null | LC_ALL=C sort | grep -E '^[123]-[01]-[0-9]{14}-[a-z0-9-]+\.job$'; }
 
+# Is $1 pinned to $2? Only the first listed agent in AGENTS (DRAFTS_AGENTS) whose -<agent>- appears in the id
+# owns it, so an id holding two listed agents' pins belongs to the first listed one, never to both.
+is_pinned_to() { # $1 id, $2 agent
+  local _a _owner=""
+  for _a in $AGENTS; do case $1 in *-"$_a"-*) _owner=$_a; break ;; esac; done
+  [ -n "$_owner" ] && [ "$_owner" = "$2" ]
+}
+
+# Claim one job: the mv from pending/ to running/ is the claim, and only one runner's mv can win it. The
+# claiming agent is recorded beside the claimed job, so a later startup can tell its own running/ jobs from
+# another runner's without trusting a foreign pid.
+claim_job() { # $1 = file name
+  mv "$QROOT/pending/$1" "$QROOT/running/$1" 2>/dev/null || return 1
+  echo "$AGENT" > "$QROOT/running/$1.agent"
+  return 0
+}
+
+# Jobs a crashed runner left in running/ go back to pending, but only this agent's own: a running/<job>.agent
+# file naming another agent belongs to a live runner on another machine, whose pid means nothing here.
+recover_running() {
+  local f owner
+  for f in "$QROOT/running/"*.job; do
+    [ -f "$f" ] || continue
+    owner=$(cat "$f.agent" 2>/dev/null || true)
+    [ "$owner" = "$AGENT" ] || continue
+    fq_log "recovered $(basename "$f") from running/"
+    mv "$f" "$QROOT/pending/"
+    rm -f "$f.agent"
+  done
+}
+
 # The job's security grade from the first 80 lines of its brief (the brief is the job line's 3rd field, under
 # $BDIR): a Grade line (Grade: S2, **Grade S3**, Grade: **S2** ...) or a line starting with S1/S2/S3. No grade
 # line means S1, and the runner logs it once per job.
 lane_class() {
-  local jobf=$1 brief g id base
+  local jobf=$1 brief g id base _id _kind _rest
   [ -f "$1" ] && jobf=$1 || jobf="$QROOT/pending/$1"
   base=$(basename "$jobf"); id=${base#*-*-*-}; id=${id%.job}
-  brief=$(cut -d' ' -f3 "$jobf" 2>/dev/null)
+  brief=""
+  if [ -f "$jobf" ]; then
+    # The brief is the job line's 3rd field, read the way parse_job reads it (IFS fields, not a fixed split).
+    # A brief name holding / or .. is refused: it is never joined onto $BDIR.
+    read -r _id _kind brief _rest < "$jobf" 2>/dev/null
+    case $brief in */*|*..*) brief="" ;; esac
+  fi
   g=""
   if [ -n "$brief" ] && [ -f "$BDIR/$brief" ]; then
-    g=$(head -n 80 "$BDIR/$brief" 2>/dev/null | grep -a -oE 'Grade:?[[:space:]]*[*]*[[:space:]]*S[123]|^[*]*S[123]($|[ ,.)*:])' | head -1 | grep -oE 'S[123]' | head -1)
+    # Strip CR first, so a CRLF line end does not hide a grade at the end of the line; the line-start form
+    # takes a tab, a hyphen, a space, a comma, a dot, a ), a : or a * after the grade.
+    g=$(head -n 80 "$BDIR/$brief" 2>/dev/null | tr -d '\r' | grep -a -oE 'Grade:?[[:space:]]*[*]*[[:space:]]*S[123]|^[*]*S[123]([-[:space:],.)*:]|$)' | head -1 | grep -oE 'S[123]' | head -1)
   fi
   case $g in S1|S2|S3) echo "$g"; return 0 ;; esac
   # Once per job: lane_class runs in a subshell (command substitution), so the log file itself is the record.
-  if [ -z "${LOGFILE:-}" ] || ! grep -qF "$id: the brief has no grade line; treated as S1" "$LOGFILE" 2>/dev/null; then
-    fq_log "$id: the brief has no grade line; treated as S1"
+  # Anchor the id (start of line or after a space, the date prefix), so the warning for xa does not
+  # suppress the one for a. Two runners can both warn once at the same moment; that race is acceptable.
+  # The warning goes to the log only: fq_log's stdout is discarded, so a caller capturing this function's
+  # output (lane_order) sees exactly the class, never the log line.
+  if [ -z "${LOGFILE:-}" ] || ! grep -qE "(^| )${id}: the brief has no grade line; treated as S1" "$LOGFILE" 2>/dev/null; then
+    fq_log "$id: the brief has no grade line; treated as S1" > /dev/null
   fi
   echo S1
 }
@@ -159,9 +202,11 @@ lane_class() {
 # Pending jobs in this agent's order: jobs pinned to this agent and jobs of its DRAFTS_FIRST classes first,
 # then all others. Inside each group the pending_names order.
 lane_order() {
-  local f c own=() oth=()
+  local f c own=() oth=() _fid
   while IFS= read -r f; do
-    case $f in *-"$AGENT"-*) own+=("$f"); continue ;; esac
+    _fid=${f#*-*-*-}; _fid=${_fid%.job}
+    # Pinned to this agent (the first-listed owner rule, is_pinned_to) goes first, whatever its class.
+    if is_pinned_to "$_fid" "$AGENT"; then own+=("$f"); continue; fi
     c=$(lane_class "$f")
     local _first=0 _fc
     for _fc in $FIRST; do [ "$_fc" = "$c" ] && _first=1; done
@@ -206,6 +251,7 @@ parse_job() {  # $1 = path, $2 = file name
 
 hold_file() {  # $1 = path in pending/running, $2 = reason, $3 = id
   local base; base=$(basename "$1")
+  rm -f "$QROOT/running/$base.agent"   # the job leaves running/, so its claim marker goes with it
   mkdir -p "$RUNS/$3"; echo "$2" > "$RUNS/$3/reason.txt"
   mv "$1" "$QROOT/held/$base"
   fq_log "held $3: $2"
@@ -215,21 +261,23 @@ cover_json_for() { echo "$RUNS/$1/cover.json"; }
 
 PICK=""
 pick_job() {
-  local f p
+  local f p fid _a _pinned
   PICK=""
   while IFS= read -r f; do
+    # First, before every other check: a job pinned to another agent is not this agent's, even when its
+    # line is malformed. The id comes from the file name, as parse_job reads it, not from the line.
+    fid=${f#*-*-*-}; fid=${fid%.job}
+    _pinned=0
+    for _a in $AGENTS; do
+      [ "$_a" = "$AGENT" ] && continue
+      if is_pinned_to "$fid" "$_a"; then _pinned=1; break; fi
+    done
+    [ "$_pinned" = 1 ] && continue
     p=$QROOT/pending/$f
     if ! parse_job "$p" "$f"; then
       mkdir -p "$RUNS/bad"; fq_log "held $f: malformed job file"
       mv "$p" "$QROOT/held/$f"; continue
     fi
-    # A job pinned to another agent (its id holds -<agent>- for an agent in DRAFTS_AGENTS) is not this agent's.
-    local _pinned=0 _a
-    for _a in $AGENTS; do
-      [ "$_a" = "$AGENT" ] && continue
-      case $J_id in *-"$_a"-*) _pinned=1; break ;; esac
-    done
-    [ "$_pinned" = 1 ] && continue
     if [ "$GATE_NIGHT" = 0 ] && [ "$GATE_AWAY" = 0 ] && heavy_grading "$J_kind" "$J_pkg"; then
       log_once "deferred heavy-package job(s) while the user is present and it is not night (first: $J_id)"
       continue
@@ -252,6 +300,7 @@ finalize_grader() {
   local v; v=$(fq_verdict "$GKIND" "$GID" "$GRD")
   local name; name=$(basename "$GFILE")
   if [ "$v" = ACCEPT ]; then mv "$GFILE" "$QROOT/done/$name"; else mv "$GFILE" "$QROOT/held/$name"; fi
+  rm -f "$QROOT/running/$name.agent"
   # An accepted cover/testgap test is copied out of its worktree by `combine`, so that worktree stays until then.
   if [ "$v" != ACCEPT ] || [ "$GKIND" = fixtest ]; then fq_cleanup_wt "$GID"; fi
   fq_log "result $GID $GKIND $GPKG $v"
@@ -268,7 +317,7 @@ run_one() {  # $1 = file name (already parsed: J_*)
   local REPO REPO_WIN; REPO=$(repo_path "$repo"); REPO_WIN=$(repo_win "$repo")
   local RD=$RUNS/$id L
   mkdir -p "$RD"; L=$RD/$id.log
-  mv "$QROOT/pending/$f" "$QROOT/running/$f" || { fq_log "could not claim $f"; return; }
+  claim_job "$f" || { fq_log "could not claim $f"; return; }
   fq_cleanup_wt "$id"
   local g0; g0=$(gatelines)
   local _agent_suf=""; [ "$AGENT" != main ] && _agent_suf=" agent $AGENT"
@@ -278,12 +327,12 @@ run_one() {  # $1 = file name (already parsed: J_*)
   fq_log "end $id rc=$rc $(grep -a '^Outcome:' "$L" | tail -1)"
   if [ $rc -eq 8 ]; then
     fq_log "the rule closed (yield, game, quiet window or another model in use); $id goes back to pending unchanged; next try in ${RETRY}s (a game signal must stay quiet for 10 minutes)"
-    fq_cleanup_wt "$id"; mv "$QROOT/running/$f" "$QROOT/pending/$f"
+    fq_cleanup_wt "$id"; mv "$QROOT/running/$f" "$QROOT/pending/$f"; rm -f "$QROOT/running/$f.agent"
     fq_sleep "$RETRY"; return
   fi
   if [ $rc -eq 6 ] || [ $rc -eq 7 ]; then
     fq_log "exit $rc (6 = not enough free graphics memory, 7 = another local job running): $id back to pending, retry in ${RETRY}s"
-    fq_cleanup_wt "$id"; mv "$QROOT/running/$f" "$QROOT/pending/$f"
+    fq_cleanup_wt "$id"; mv "$QROOT/running/$f" "$QROOT/pending/$f"; rm -f "$QROOT/running/$f.agent"
     fq_sleep "$RETRY"; return
   fi
   # A turn-limit run is graded like a finished one when it left changes.
@@ -335,12 +384,12 @@ run_one() {  # $1 = file name (already parsed: J_*)
     hunt)
       fq_hunt_checks "$id" "$base" "$pkg" "$other" "$tags" "$RD" "$got"
       fq_cleanup_wt "$id"
-      mv "$QROOT/running/$f" "$QROOT/done/$f"
+      mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
       fq_log "result $id hunt $pkg collected: $(grep -a -E '^(ok|FAIL|--- FAIL)' "$RD/$id.checks" | head -4 | tr '\n' ' ') $got"
       ;;
     logtriage)
       cp "$L" "$RD/report.md"
-      mv "$QROOT/running/$f" "$QROOT/done/$f"
+      mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
       fq_log "result $id logtriage report at $RD/report.md"
       fq_continue "$id" "$brief" "$turns" "$pkg" "$RD/report.md" "$repo"
       ;;
@@ -546,17 +595,8 @@ cmd_run() {
   echo $$ > "$lock/pid"
   # The value is put in now: lock is local, and the EXIT trap runs after this function has returned.
   trap "rm -rf '$lock'" EXIT
-  # jobs a crashed runner left in running/ go back to pending, unless another agent's runner is alive on this
-  # queue (its running/ jobs are claimed, not crashed).
-  local f _live=0 _olock _opid
-  for _olock in "$QROOT"/runner*.lock; do
-    [ -d "$_olock" ] && [ "$_olock" != "$lock" ] || continue
-    _opid=$(cat "$_olock/pid" 2>/dev/null)
-    [ -n "$_opid" ] && kill -0 "$_opid" 2>/dev/null && _live=1
-  done
-  if [ "$_live" = 0 ]; then
-    for f in "$QROOT/running/"*.job; do [ -f "$f" ] && { fq_log "recovered $(basename "$f") from running/"; mv "$f" "$QROOT/pending/"; }; done
-  fi
+  # Jobs a crashed runner left in running/ go back to pending, this agent's own only (recover_running).
+  recover_running
   fq_log "runner started (pid $$, dry=$DRY)"
   local loops=0
   while :; do
