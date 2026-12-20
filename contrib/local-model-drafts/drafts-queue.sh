@@ -36,6 +36,15 @@ _re_roots='^[A-Za-z0-9_-]+([|][A-Za-z0-9_-]+)*$'
 [[ $PKG_ROOTS =~ $_re_roots ]] || { echo "DRAFTS_PKG_ROOTS must be folder names separated by | (letters, digits, _ and -): '$PKG_ROOTS'"; exit 2; }
 CONT_MAX=2                    # continuation links per draft
 QROOT=${DRAFTS_ROOT:-$HOME_DIR/queue}
+# Two runners share one queue: DRAFTS_AGENT names this one (main by default), DRAFTS_FIRST lists the lane
+# classes this agent takes first (S1 S2 S3 = no preference), DRAFTS_AGENTS lists every agent that may pin a job.
+AGENT=${DRAFTS_AGENT:-main}
+FIRST=${DRAFTS_FIRST:-"S1 S2 S3"}
+AGENTS=${DRAFTS_AGENTS:-}
+[[ $AGENT =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "DRAFTS_AGENT must be a plain agent name (letters, digits, -): '$AGENT'"; exit 2; }
+for _a in $AGENTS; do [[ $_a =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "DRAFTS_AGENTS entries must be plain agent names: '$_a'"; exit 2; }; done
+STOPFILE=$QROOT/STOP
+[ "$AGENT" = main ] || STOPFILE=$QROOT/STOP-$AGENT
 RUNS=${DRAFTS_RUNS:-$HOME_DIR/runs/fq}
 RUNS_TOP=$(dirname "$RUNS")
 BDIR=${DRAFTS_BRIEFS:-$HOME_DIR/briefs}
@@ -105,7 +114,11 @@ GATE_JSON=""; GATE_RC=1; GATE_OPEN=0; GATE_NIGHT=0; GATE_AWAY=0; GATE_WHY=""
 gate_check() {
   local re_json='^\{.*"ok".*\}$' re_n='"night"[[:space:]]*:[[:space:]]*true' re_a='"away"[[:space:]]*:[[:space:]]*true'
   if [ -n "${DRAFTS_GATE:-}" ]; then GATE_JSON=$("$DRAFTS_GATE" 2>&1); GATE_RC=$?
-  else GATE_JSON=$(powershell.exe -NoProfile -File "$WAIT" -Check 2>&1 | tr -d '\r' | tail -1); GATE_RC=${PIPESTATUS[0]}; fi
+  else
+    local _gtmp; _gtmp=$(mktemp)
+    powershell.exe -NoProfile -File "$WAIT" -Check > "$_gtmp" 2>&1; GATE_RC=$?
+    GATE_JSON=$(tr -d '\r' < "$_gtmp" | tail -1); rm -f "$_gtmp"
+  fi
   GATE_OPEN=0; GATE_NIGHT=0; GATE_AWAY=0
   if ! [[ $GATE_JSON =~ $re_json ]]; then
     GATE_WHY="gate closed: -Check printed no JSON (switch missing?): $(echo "$GATE_JSON" | head -c 120)"
@@ -122,6 +135,42 @@ is_heavy_pkg() { local p; for p in $HEAVY_PKGS; do [ "$1" = "$p" ] && return 0; 
 heavy_grading() { case $1 in cover|testgap|fixtest) is_heavy_pkg "$2" ;; *) return 1 ;; esac; }
 
 pending_names() { ls "$QROOT/pending" 2>/dev/null | LC_ALL=C sort | grep -E '^[123]-[01]-[0-9]{14}-[a-z0-9-]+\.job$'; }
+
+# The job's security grade from the first 80 lines of its brief (the brief is the job line's 3rd field, under
+# $BDIR): a Grade line (Grade: S2, **Grade S3**, Grade: **S2** ...) or a line starting with S1/S2/S3. No grade
+# line means S1, and the runner logs it once per job.
+lane_class() {
+  local jobf=$1 brief g id base
+  [ -f "$1" ] && jobf=$1 || jobf="$QROOT/pending/$1"
+  base=$(basename "$jobf"); id=${base#*-*-*-}; id=${id%.job}
+  brief=$(cut -d' ' -f3 "$jobf" 2>/dev/null)
+  g=""
+  if [ -n "$brief" ] && [ -f "$BDIR/$brief" ]; then
+    g=$(head -n 80 "$BDIR/$brief" 2>/dev/null | grep -a -oE 'Grade:?[[:space:]]*[*]*[[:space:]]*S[123]|^[*]*S[123]($|[ ,.)*:])' | head -1 | grep -oE 'S[123]' | head -1)
+  fi
+  case $g in S1|S2|S3) echo "$g"; return 0 ;; esac
+  # Once per job: lane_class runs in a subshell (command substitution), so the log file itself is the record.
+  if [ -z "${LOGFILE:-}" ] || ! grep -qF "$id: the brief has no grade line; treated as S1" "$LOGFILE" 2>/dev/null; then
+    fq_log "$id: the brief has no grade line; treated as S1"
+  fi
+  echo S1
+}
+
+# Pending jobs in this agent's order: jobs pinned to this agent and jobs of its DRAFTS_FIRST classes first,
+# then all others. Inside each group the pending_names order.
+lane_order() {
+  local f c own=() oth=()
+  while IFS= read -r f; do
+    case $f in *-"$AGENT"-*) own+=("$f"); continue ;; esac
+    c=$(lane_class "$f")
+    local _first=0 _fc
+    for _fc in $FIRST; do [ "$_fc" = "$c" ] && _first=1; done
+    if [ "$_first" = 1 ]; then own+=("$f"); else oth+=("$f"); fi
+  done < <(pending_names)
+  local _f
+  for _f in "${own[@]}"; do echo "$_f"; done
+  for _f in "${oth[@]}"; do echo "$_f"; done
+}
 
 # Parse and validate a job file. Sets J_id J_kind J_brief J_base J_turns J_pkg J_other J_tags J_files J_re.
 # Every field is checked here again: nothing from a file reaches a command unchecked.
@@ -174,6 +223,13 @@ pick_job() {
       mkdir -p "$RUNS/bad"; fq_log "held $f: malformed job file"
       mv "$p" "$QROOT/held/$f"; continue
     fi
+    # A job pinned to another agent (its id holds -<agent>- for an agent in DRAFTS_AGENTS) is not this agent's.
+    local _pinned=0 _a
+    for _a in $AGENTS; do
+      [ "$_a" = "$AGENT" ] && continue
+      case $J_id in *-"$_a"-*) _pinned=1; break ;; esac
+    done
+    [ "$_pinned" = 1 ] && continue
     if [ "$GATE_NIGHT" = 0 ] && [ "$GATE_AWAY" = 0 ] && heavy_grading "$J_kind" "$J_pkg"; then
       log_once "deferred heavy-package job(s) while the user is present and it is not night (first: $J_id)"
       continue
@@ -183,7 +239,7 @@ pick_job() {
     esac
     [ -f "$BDIR/$J_brief" ] || { hold_file "$p" "brief $J_brief is gone" "$J_id"; continue; }
     PICK=$f; return 0
-  done < <(pending_names)
+  done < <(lane_order)
   return 1
 }
 
@@ -215,7 +271,8 @@ run_one() {  # $1 = file name (already parsed: J_*)
   mv "$QROOT/pending/$f" "$QROOT/running/$f" || { fq_log "could not claim $f"; return; }
   fq_cleanup_wt "$id"
   local g0; g0=$(gatelines)
-  fq_log "start $id ($pkg at $base$( [ "$repo" = "$DEFAULT_REPO" ] || echo ", repository $repo"))"
+  local _agent_suf=""; [ "$AGENT" != main ] && _agent_suf=" agent $AGENT"
+  fq_log "start $id ($pkg at $base$( [ "$repo" = "$DEFAULT_REPO" ] || echo ", repository $repo"))$_agent_suf"
   fq_run_job "$id" "$brief" "$base" "$turns" "$kind" "$L"
   local rc=$?
   fq_log "end $id rc=$rc $(grep -a '^Outcome:' "$L" | tail -1)"
@@ -427,7 +484,7 @@ cmd_status() {
   h=$(ls "$QROOT/held" 2>/dev/null | wc -l); d=$(ls "$QROOT/done" 2>/dev/null | wc -l)
   echo "pending $p, running $r, held $h, done $d"
   echo "next: $(pending_names | head -1)"
-  [ -f "$QROOT/STOP" ] && echo "STOP file present"
+  [ -f "$STOPFILE" ] && echo "STOP file present"
   gate_check; echo "gate: ${GATE_JSON:-none} (rc=$GATE_RC)"
 }
 
@@ -480,6 +537,7 @@ cmd_combine() {
 
 cmd_run() {
   local lock=$QROOT/runner.lock opid
+  [ "$AGENT" = main ] || lock=$QROOT/runner-$AGENT.lock
   if ! mkdir "$lock" 2>/dev/null; then
     opid=$(cat "$lock/pid" 2>/dev/null)
     if [ -n "$opid" ] && kill -0 "$opid" 2>/dev/null; then echo "another runner is alive (pid $opid); refusing"; exit 9; fi
@@ -488,15 +546,23 @@ cmd_run() {
   echo $$ > "$lock/pid"
   # The value is put in now: lock is local, and the EXIT trap runs after this function has returned.
   trap "rm -rf '$lock'" EXIT
-  # jobs a crashed runner left in running/ go back to pending (no model job runs: we hold the lock)
-  local f
-  for f in "$QROOT/running/"*.job; do [ -f "$f" ] && { fq_log "recovered $(basename "$f") from running/"; mv "$f" "$QROOT/pending/"; }; done
+  # jobs a crashed runner left in running/ go back to pending, unless another agent's runner is alive on this
+  # queue (its running/ jobs are claimed, not crashed).
+  local f _live=0 _olock _opid
+  for _olock in "$QROOT"/runner*.lock; do
+    [ -d "$_olock" ] && [ "$_olock" != "$lock" ] || continue
+    _opid=$(cat "$_olock/pid" 2>/dev/null)
+    [ -n "$_opid" ] && kill -0 "$_opid" 2>/dev/null && _live=1
+  done
+  if [ "$_live" = 0 ]; then
+    for f in "$QROOT/running/"*.job; do [ -f "$f" ] && { fq_log "recovered $(basename "$f") from running/"; mv "$f" "$QROOT/pending/"; }; done
+  fi
   fq_log "runner started (pid $$, dry=$DRY)"
   local loops=0
   while :; do
     loops=$((loops + 1))
     if [ -n "${DRAFTS_MAXLOOPS:-}" ] && [ $loops -gt "$DRAFTS_MAXLOOPS" ]; then fq_log "loop limit reached (test)"; break; fi
-    if [ -f "$QROOT/STOP" ]; then fq_log "STOP file seen: no new job"; rm -f "$QROOT/STOP"; break; fi
+    if [ -f "$STOPFILE" ]; then fq_log "STOP file seen: no new job"; rm -f "$STOPFILE"; break; fi
     if [ -f "$QROOT/PAUSED" ]; then fq_log "PAUSED file seen: no new job"; break; fi
     [ $STOPNOW = 1 ] && break
     poll_grader
@@ -509,7 +575,7 @@ cmd_run() {
     if [ "$(pending_names | wc -l)" -lt "$TOPUP_LOW" ]; then topup_start; fi
     # Check STOP, the gate and the no-start rule again right before a start (a top-up can run past a window end
     # or past the no-start time).
-    if [ -f "$QROOT/STOP" ]; then fq_log "STOP file seen after the top-up: no new job"; rm -f "$QROOT/STOP"; break; fi
+    if [ -f "$STOPFILE" ]; then fq_log "STOP file seen after the top-up: no new job"; rm -f "$STOPFILE"; break; fi
     if [ -f "$QROOT/PAUSED" ]; then fq_log "PAUSED file seen: no new job"; break; fi
     if ! gate_check; then log_once "$GATE_WHY"; fq_sleep "$POLL"; continue; fi
     if late; then log_once "$(late_msg)"; fq_sleep "$POLL"; continue; fi
