@@ -47,12 +47,12 @@ drun() {
   DRAFTS_AGENT=$1 bash "$SRC" run --dry-run > "$S/$2.out" 2>&1
 }
 # ---- functions loaded the way test-topup-zero.sh loads them ----
-eval "$(sed -n '/^lane_class() {/,/^}/p; /^lane_order() {/,/^}/p; /^pick_job() {/,/^}/p; /^parse_job() {/,/^}/p; /^gate_check() {/,/^}/p; /^hold_file() {/,/^}/p; /^claim_job() {/,/^}/p; /^recover_running() {/,/^}/p; /^is_pinned_to() {/,/^}/p' "$SRC")"
-eval "$(sed -n '/^pending_names() /p; /^cover_json_for() /p; /^is_heavy_pkg() /p; /^heavy_grading() /p; /^log_once() /p' "$SRC")"
-type lane_class lane_order pick_job gate_check claim_job recover_running is_pinned_to > /dev/null 2>&1 || { echo "FAIL: lane_class, lane_order, pick_job, gate_check, claim_job, recover_running or is_pinned_to not found in $SRC"; exit 1; }
+eval "$(sed -n '/^lane_class() {/,/^}/p; /^lane_order() {/,/^}/p; /^pick_job() {/,/^}/p; /^parse_job() {/,/^}/p; /^gate_check() {/,/^}/p; /^hold_file() {/,/^}/p; /^claim_job() {/,/^}/p; /^recover_running() {/,/^}/p; /^pin_owner() {/,/^}/p; /^requeue_job() {/,/^}/p' "$SRC")"
+eval "$(sed -n '/^pending_names() /p; /^is_pinned_to() /p; /^cover_json_for() /p; /^is_heavy_pkg() /p; /^heavy_grading() /p; /^log_once() /p' "$SRC")"
+type lane_class lane_order pick_job gate_check claim_job recover_running requeue_job is_pinned_to pin_owner > /dev/null 2>&1 || { echo "FAIL: a function under test (lane_class ... pin_owner) was not found in $SRC"; exit 1; }
 QROOT=$S/qunit; BDIR=$S/bunit; LOGFILE=$S/unit.log; LASTMSG=""
 WAIT=$S/wait-window.ps1   # gate_check reads $WAIT when DRAFTS_GATE is unset; set -u would abort on it
-fq_log() { echo "$*" >> "$LOGFILE"; }
+fq_log() { echo "$*" | tee -a "$LOGFILE"; }   # like drafts-lib.sh: the line also goes to stdout, so a leak into a captured value shows
 DEFAULT_REPO=main; PKG_ROOTS="internal|cmd"; HEAVY_PKGS=""; GATE_NIGHT=1; GATE_AWAY=1
 repo_path() { [ "$1" = main ] && echo "$S/repo" || return 1; }
 mkdir -p "$QROOT/pending" "$QROOT/running" "$QROOT/done" "$QROOT/held" "$BDIR"
@@ -183,11 +183,12 @@ PS_EXIT=8 PATH="$S/rbin:$PATH" gate_check; rc=$?
 PS_EXIT=0 PATH="$S/rbin:$PATH" gate_check; rc=$?
 [ $rc -eq 0 ] && [ "$GATE_OPEN" = 1 ] && ok || bad "gate_check exit 0 read as closed (rc=$rc GATE_OPEN=$GATE_OPEN)"
 export DRAFTS_GATE="$S/wgate.sh"
-# Claim race: two claimers released at once on the same mv, ten rounds; exactly one wins each round
+# Claim race: two claimers released at once on the same job, 40 rounds; exactly one wins each round (a plain mv as
+# the claim lets both win on Windows Git Bash)
 resetq; AGENT=b
 claim_ok=1
-for round in 1 2 3 4 5 6 7 8 9 10; do
-  rm -rf "$QROOT/pending" "$QROOT/running"; mkdir -p "$QROOT/pending" "$QROOT/running"
+for round in $(seq 1 40); do
+  rm -rf "$QROOT/pending" "$QROOT/running" "$QROOT/claims"; mkdir -p "$QROOT/pending" "$QROOT/running"
   echo "x" > "$QROOT/pending/race1.job"; : > "$S/claim-winners"; rm -f "$S/go"
   ( for _i in 1 2 3 4 5 6 7 8 9 10 20 30 40 50; do [ -f "$S/go" ] && break; sleep 0.01; done; claim_job race1.job && echo 1 >> "$S/claim-winners" ) &
   p1=$!
@@ -198,8 +199,34 @@ for round in 1 2 3 4 5 6 7 8 9 10; do
   [ "$(wc -l < "$S/claim-winners")" = 1 ] || claim_ok=0
   [ -f "$QROOT/running/race1.job" ] || claim_ok=0
   [ "$(cat "$QROOT/running/race1.job.agent" 2>/dev/null)" = b ] || claim_ok=0
+  [ ! -f "$QROOT/pending/race1.job" ] && [ -z "$(ls "$QROOT/claims" 2>/dev/null)" ] || claim_ok=0
 done
 [ $claim_ok = 1 ] && ok || bad "claim race: exactly one winner per round"
+# claim_job: a claim folder another runner holds blocks the claim; one older than 5 minutes is cleared
+rm -rf "$QROOT/pending" "$QROOT/running" "$QROOT/claims"; mkdir -p "$QROOT/pending" "$QROOT/running" "$QROOT/claims"
+echo "x" > "$QROOT/pending/held1.job"; mkdir "$QROOT/claims/held1.job"
+if claim_job held1.job; then bad "claim_job took a job whose claim folder is held"
+else [ -f "$QROOT/pending/held1.job" ] && [ ! -f "$QROOT/running/held1.job.agent" ] && ok || bad "a refused claim moved the job or left a marker"; fi
+touch -d '10 minutes ago' "$QROOT/claims/held1.job"
+claim_job held1.job && [ -f "$QROOT/running/held1.job" ] && ok || bad "claim_job did not clear a stale claim folder"
+[ ! -d "$QROOT/claims/held1.job" ] && ok || bad "claim folder left behind after a claim"
+# a late loser (the job already left pending/) must not touch the winner's marker
+echo "c" > "$QROOT/running/held1.job.agent"
+if claim_job held1.job; then bad "claim_job took a job that is not in pending/"
+else [ "$(cat "$QROOT/running/held1.job.agent")" = c ] && [ ! -d "$QROOT/claims/held1.job" ] && ok || bad "a late loser changed the winner's marker or kept the claim folder"; fi
+# requeue_job drops the marker; recover_running: a job with no marker is main's, no other agent's
+echo "x" > "$QROOT/running/1-0-20261201120001-nm.job"
+AGENT=b; recover_running > /dev/null
+[ -f "$QROOT/running/1-0-20261201120001-nm.job" ] && ok || bad "agent b recovered a job with no marker"
+AGENT=main; recover_running > /dev/null
+[ -f "$QROOT/pending/1-0-20261201120001-nm.job" ] && ok || bad "main did not recover a job with no marker"
+requeue_job held1.job
+[ -f "$QROOT/pending/held1.job" ] && [ ! -f "$QROOT/running/held1.job.agent" ] && ok || bad "requeue_job left the marker behind"
+AGENT=b
+# status counts jobs, not their markers
+rm -rf "$S/q"; mkdir -p "$S/q/running"
+echo "x" > "$S/q/running/1-0-20261201120000-st1.job"; echo "b" > "$S/q/running/1-0-20261201120000-st1.job.agent"
+bash "$SRC" status 2>&1 | grep -q '^pending 0, running 1,' && ok || bad "status counted the marker as a running job: $(bash "$SRC" status 2>&1 | head -1)"
 # dry run: the start log line names a non-main agent, and not main
 drun b dr-b1
 grep -q "start dr-b1 .* agent b" "$S/q/queue.log" && ok || bad "start log line missing agent b: $(grep start "$S/q/queue.log")"

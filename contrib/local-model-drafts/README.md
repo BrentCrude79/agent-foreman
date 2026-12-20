@@ -101,6 +101,15 @@ grader derives the test file name from it) and needs `files` and `re`.
 Control files: `STOP` ends the runner after the current job; `PAUSED` stops new jobs from starting; `runner.lock`
 keeps two runners from running at once.
 
+Two runners can share one queue folder (two local models, perhaps on two machines). Each sets `DRAFTS_AGENT` (default
+`main`); its start log lines end with `agent <name>`, its stop file is `STOP-<name>` and its lock `runner-<name>.lock`
+(`main` keeps `STOP` and `runner.lock`). `DRAFTS_FIRST` lists the security grades (S1, S2, S3, read from the first 80
+lines of the job's brief; no grade line means S1, logged once per job) the agent takes first. `DRAFTS_AGENTS` lists the
+agents that may pin a job: an id holding `-<agent>-` runs only on that agent (the first listed one owns an id with two
+pins). A job is claimed with an atomic `mkdir` in `claims/` before it moves to `running/`, because a plain `mv` can
+let two runners win on Windows; `running/<job>.agent` names the claiming agent, and a restarting runner puts back only
+its own running jobs.
+
 ## Continuations, top-up, combine
 
 A job that runs out of turns is queued again as `<root>-k<n>`, up to `CONT_MAX=2` links, so the model continues in

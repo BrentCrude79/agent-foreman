@@ -8,7 +8,8 @@
 # wait-window.ps1 -Check. Settings come from drafts.env (see drafts.env.example); a variable already in the
 # environment wins. Environment (tests / dry run): DRAFTS_ROOT DRAFTS_RUNS DRAFTS_BRIEFS DRAFTS_RUN DRAFTS_GATE
 # DRAFTS_GRADE DRAFTS_TOPUP DRAFTS_COMBINE DRAFTS_NOW(HHMM) DRAFTS_EPOCH DRAFTS_POLL DRAFTS_RETRY DRAFTS_MAXLOOPS
-# DRAFTS_HEAVY DRAFTS_GATE_LOG DRAFTS_PYTHON DRAFTS_REPO PEAK_LEAD_MIN.
+# DRAFTS_HEAVY DRAFTS_GATE_LOG DRAFTS_PYTHON DRAFTS_REPO PEAK_LEAD_MIN. Two runners on one queue: DRAFTS_AGENT
+# DRAFTS_FIRST DRAFTS_AGENTS (see drafts.env.example).
 set -u
 T=${DRAFTS_TOOLS:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}   # DRAFTS_TOOLS: tests only
 . "$T/drafts-env.sh" || exit 2
@@ -136,34 +137,56 @@ heavy_grading() { case $1 in cover|testgap|fixtest) is_heavy_pkg "$2" ;; *) retu
 
 pending_names() { ls "$QROOT/pending" 2>/dev/null | LC_ALL=C sort | grep -E '^[123]-[01]-[0-9]{14}-[a-z0-9-]+\.job$'; }
 
-# Is $1 pinned to $2? Only the first listed agent in AGENTS (DRAFTS_AGENTS) whose -<agent>- appears in the id
-# owns it, so an id holding two listed agents' pins belongs to the first listed one, never to both.
-is_pinned_to() { # $1 id, $2 agent
-  local _a _owner=""
-  for _a in $AGENTS; do case $1 in *-"$_a"-*) _owner=$_a; break ;; esac; done
-  [ -n "$_owner" ] && [ "$_owner" = "$2" ]
-}
-
-# Claim one job: the mv from pending/ to running/ is the claim, and only one runner's mv can win it. The
-# claiming agent is recorded beside the claimed job, so a later startup can tell its own running/ jobs from
-# another runner's without trusting a foreign pid.
-claim_job() { # $1 = file name
-  mv "$QROOT/pending/$1" "$QROOT/running/$1" 2>/dev/null || return 1
-  echo "$AGENT" > "$QROOT/running/$1.agent"
+# The agent a job id is pinned to: the first agent in AGENTS (DRAFTS_AGENTS) whose -<agent>- appears in the id,
+# or nothing. An id holding two listed agents' pins belongs to the first listed one, never to both.
+pin_owner() { # $1 id
+  local _a
+  for _a in $AGENTS; do case $1 in *-"$_a"-*) echo "$_a"; return 0 ;; esac; done
   return 0
 }
 
+is_pinned_to() { [ "$(pin_owner "$1")" = "$2" ]; }   # $1 id, $2 agent (never empty)
+
+# Claim one job. mv alone is not an atomic claim on Windows (Git Bash): two mv calls of the same file can both
+# succeed. mkdir is atomic everywhere, so the runner first takes a claim folder named for the job (one mkdir wins
+# it) and holds it for the few commands of the claim; the mv stays as a second check. While it holds the claim
+# folder nobody else moves the job, so the agent marker is written before the mv: a job in running/ always has
+# its marker, and a late loser (the job already gone from pending/) never touches the winner's marker.
+# The marker records the claiming agent beside the claimed job, so a later startup can tell its own running/ jobs from
+# another runner's without trusting a foreign pid.
+claim_job() { # $1 = file name
+  local f=$1 cm=$QROOT/claims/$1
+  mkdir -p "$QROOT/claims"
+  # A claim folder older than 5 minutes was left by a runner that died in the middle of a claim.
+  if [ -d "$cm" ] && [ -n "$(find "$cm" -maxdepth 0 -mmin +5 2>/dev/null)" ]; then rmdir "$cm" 2>/dev/null; fi
+  mkdir "$cm" 2>/dev/null || return 1
+  if [ ! -f "$QROOT/pending/$f" ]; then rmdir "$cm" 2>/dev/null; return 1; fi
+  echo "$AGENT" > "$QROOT/running/$f.agent"
+  mv "$QROOT/pending/$f" "$QROOT/running/$f" 2>/dev/null || { rm -f "$QROOT/running/$f.agent"; rmdir "$cm" 2>/dev/null; return 1; }
+  rmdir "$cm" 2>/dev/null
+  return 0
+}
+
+# Put a running job back in pending. The marker goes first: once the job is in pending/ another runner may claim
+# it and write its own marker, which this runner must not delete.
+requeue_job() { # $1 = file name
+  rm -f "$QROOT/running/$1.agent"
+  mv "$QROOT/running/$1" "$QROOT/pending/$1"
+}
+
 # Jobs a crashed runner left in running/ go back to pending, but only this agent's own: a running/<job>.agent
-# file naming another agent belongs to a live runner on another machine, whose pid means nothing here.
+# file naming another agent belongs to a live runner on another machine, whose pid means nothing here. A job
+# with no marker predates the markers, when main was the only runner: it is main's.
 recover_running() {
   local f owner
   for f in "$QROOT/running/"*.job; do
     [ -f "$f" ] || continue
     owner=$(cat "$f.agent" 2>/dev/null || true)
+    [ -n "$owner" ] || owner=main
     [ "$owner" = "$AGENT" ] || continue
     fq_log "recovered $(basename "$f") from running/"
-    mv "$f" "$QROOT/pending/"
-    rm -f "$f.agent"
+    requeue_job "$(basename "$f")"
+    # (requeue_job dropped the marker already)
   done
 }
 
@@ -202,19 +225,19 @@ lane_class() {
 # Pending jobs in this agent's order: jobs pinned to this agent and jobs of its DRAFTS_FIRST classes first,
 # then all others. Inside each group the pending_names order.
 lane_order() {
-  local f c own=() oth=() _fid
+  local f c own=() oth=() _fid _first _fc
   while IFS= read -r f; do
     _fid=${f#*-*-*-}; _fid=${_fid%.job}
     # Pinned to this agent (the first-listed owner rule, is_pinned_to) goes first, whatever its class.
     if is_pinned_to "$_fid" "$AGENT"; then own+=("$f"); continue; fi
     c=$(lane_class "$f")
-    local _first=0 _fc
+    _first=0
     for _fc in $FIRST; do [ "$_fc" = "$c" ] && _first=1; done
     if [ "$_first" = 1 ]; then own+=("$f"); else oth+=("$f"); fi
   done < <(pending_names)
   local _f
-  for _f in "${own[@]}"; do echo "$_f"; done
-  for _f in "${oth[@]}"; do echo "$_f"; done
+  for _f in ${own[@]+"${own[@]}"}; do echo "$_f"; done   # the + form keeps an empty array safe under set -u
+  for _f in ${oth[@]+"${oth[@]}"}; do echo "$_f"; done
 }
 
 # Parse and validate a job file. Sets J_id J_kind J_brief J_base J_turns J_pkg J_other J_tags J_files J_re.
@@ -327,12 +350,12 @@ run_one() {  # $1 = file name (already parsed: J_*)
   fq_log "end $id rc=$rc $(grep -a '^Outcome:' "$L" | tail -1)"
   if [ $rc -eq 8 ]; then
     fq_log "the rule closed (yield, game, quiet window or another model in use); $id goes back to pending unchanged; next try in ${RETRY}s (a game signal must stay quiet for 10 minutes)"
-    fq_cleanup_wt "$id"; mv "$QROOT/running/$f" "$QROOT/pending/$f"; rm -f "$QROOT/running/$f.agent"
+    fq_cleanup_wt "$id"; requeue_job "$f"
     fq_sleep "$RETRY"; return
   fi
   if [ $rc -eq 6 ] || [ $rc -eq 7 ]; then
     fq_log "exit $rc (6 = not enough free graphics memory, 7 = another local job running): $id back to pending, retry in ${RETRY}s"
-    fq_cleanup_wt "$id"; mv "$QROOT/running/$f" "$QROOT/pending/$f"; rm -f "$QROOT/running/$f.agent"
+    fq_cleanup_wt "$id"; requeue_job "$f"
     fq_sleep "$RETRY"; return
   fi
   # A turn-limit run is graded like a finished one when it left changes.
@@ -529,7 +552,7 @@ topup() {
 # ---------- commands ----------
 cmd_status() {
   local p r h d
-  p=$(pending_names | wc -l); r=$(ls "$QROOT/running" 2>/dev/null | wc -l)
+  p=$(pending_names | wc -l); r=$(ls "$QROOT/running" 2>/dev/null | grep -c '\.job$')   # the .agent markers beside the jobs are not jobs
   h=$(ls "$QROOT/held" 2>/dev/null | wc -l); d=$(ls "$QROOT/done" 2>/dev/null | wc -l)
   echo "pending $p, running $r, held $h, done $d"
   echo "next: $(pending_names | head -1)"
