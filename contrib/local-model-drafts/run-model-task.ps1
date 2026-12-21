@@ -223,6 +223,8 @@ $slowRule- Create a new file with the Edit tool (old_string empty, new_string th
   # This process only; restored in finally. --bare means ANTHROPIC_API_KEY is the
   # only credential read (never your login). The model server gets the key from DRAFTS_MODEL_KEY_FILE
   # (never printed); an -Endpoint you started gets a placeholder.
+  $bashDefTimeout = Get-PositiveIntConf 'DRAFTS_BASH_TIMEOUT_MS' 1200000
+  $bashMaxTimeout = Get-PositiveIntConf 'DRAFTS_BASH_MAX_TIMEOUT_MS' 2400000
   $saved = @{}
   $vars = [ordered]@{
     ANTHROPIC_BASE_URL                       = $script:ModelUrl
@@ -238,6 +240,8 @@ $slowRule- Create a new file with the Edit tool (old_string empty, new_string th
     CLAUDE_CODE_MAX_CONTEXT_TOKENS           = '204800'
     CLAUDE_CODE_MAX_OUTPUT_TOKENS            = '16384'
     API_TIMEOUT_MS                           = '3000000'
+    BASH_DEFAULT_TIMEOUT_MS                  = "$bashDefTimeout"
+    BASH_MAX_TIMEOUT_MS                      = "$bashMaxTimeout"
     MAX_THINKING_TOKENS                      = $(if ($Think) { $null } else { '0' })
     # The safety gate: the shims named go and gofmt come first, so every go or gofmt the worker runs is
     # checked (drafts_gate.py) before the real one runs.

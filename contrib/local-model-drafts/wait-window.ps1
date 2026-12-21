@@ -1,7 +1,8 @@
 <#
   Waits until the window rule allows the local model to run: open whenever it is outside the quiet hours
   (DRAFTS_QUIET_START to DRAFTS_QUIET_END; none by default) and no game signal showed in the last 10 minutes
-  (Steam's RunningAppID when DRAFTS_GAME_CHECK is on, or another program over 3 GB of graphics memory).
+  (when DRAFTS_GAME_CHECK is on: Steam's RunningAppID, another program over DRAFTS_GAME_VRAM_GB (default 3) GB
+  of graphics memory seen on two checks in a row, or a python process under a DRAFTS_GAME_LAUNCHERS launcher).
   There is no idle condition. Checks every 60 s; prints one line and exits 0 when the rule opens, or exits 3 at
   -GiveUp (default 24 hours from now). While it waits and a game signal shows, it unloads the model through
   DRAFTS_MODEL_STOP (when set) if it is up and no job holds state\run.lock.

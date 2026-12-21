@@ -79,12 +79,59 @@ fq_has_changes() {  # $1 id, $2 job log
   [ -n "$(fq_git -C "$W" status --porcelain 2>/dev/null)" ]
 }
 
+# A hunt's verdict from the run's final message: the lines after the job log's first line that is exactly "---"
+# (the whole log when there is none). A line counts when, after leading spaces and markdown marks (backtick code
+# fences, > quote, # heading, - list, * and ** bold) are stripped, it starts with FOUND: or NOTHING:, or with a
+# label Verdict:, Report: or Result: (optionally bold) followed by FOUND or NOTHING (optionally bold or in
+# backticks). Prints the verdict as "FOUND: ..." or "NOTHING: ..."; the LAST verdict line wins. A line that merely
+# contains the word is not a verdict. args: log
+fq_hunt_verdict() {
+  awk '
+    function strip(s,   t) {
+      t = s
+      while (1) {
+        sub(/^[ \t]+/, "", t)
+        if (t ~ /^>/ )          sub(/^>[ \t]?/, "", t)
+        else if (t ~ /^#+[ \t]/) sub(/^#+[ \t]/, "", t)
+        else if (t ~ /^[-*][ \t]/) sub(/^[-*][ \t]/, "", t)
+        else if (t ~ /^\*\*/)   sub(/^\*\*/, "", t)
+        else if (t ~ /^\*/)     sub(/^\*/, "", t)
+        else if (t ~ /^`{1,3}/) sub(/^`{1,3}/, "", t)
+        else break
+      }
+      return t
+    }
+    function rest(s) {
+      sub(/^[ \t]+/, "", s)
+      if (s ~ /^[:\-]/) sub(/^[:\-][ \t]*/, "", s)
+      return s
+    }
+    { sub(/\r$/, "", $0) }
+    !seen && $0 == "---" { seen = 1; last = ""; next }
+    {
+      t = strip($0)
+      if (t ~ /^(FOUND|NOTHING)(\*\*)?:/) {
+        match(t, /^(FOUND|NOTHING)(\*\*)?:/)
+        word = (index(substr(t, 1, RLENGTH), "FOUND") > 0) ? "FOUND" : "NOTHING"
+        r = rest(substr(t, RLENGTH + 1))
+        last = (r == "") ? word ":" : word ": " r
+      } else if (t ~ /^(Verdict|Report|Result)(\*\*)?:[ \t]*(\*\*)?(`{1,3})?(FOUND|NOTHING)(`{1,3})?(\*\*)?/) {
+        match(t, /^(Verdict|Report|Result)(\*\*)?:[ \t]*(\*\*)?(`{1,3})?(FOUND|NOTHING)(`{1,3})?(\*\*)?/)
+        word = (index(substr(t, 1, RLENGTH), "FOUND") > 0) ? "FOUND" : "NOTHING"
+        r = rest(substr(t, RLENGTH + 1))
+        last = (r == "") ? word ":" : word ": " r
+      }
+    }
+    END { if (last != "") print last }
+  ' "$1"
+}
+
 # Did the run produce a usable result? Prints a short token when yes, nothing when empty.
 # args: kind rc log
 fq_got() {
   local kind=$1 rc=$2 log=$3
   case $kind in
-    hunt) grep -a -m1 -E '^(\*\*|`)?(FOUND|NOTHING):' "$log" ;;
+    hunt) fq_hunt_verdict "$log" ;;
     logtriage)
       # no grading: the run's final text is the report; empty when the run failed or said almost nothing
       if { [ "$rc" -eq 0 ] || [ "$rc" -eq 3 ]; } && [ "$(wc -c < "$log")" -gt 200 ]; then echo report; fi ;;
@@ -181,6 +228,55 @@ fq_verdict() {
   local kind=$1 id=$2 RD=$3 f
   case $kind in fixtest) f=$RD/$id.fixgrade.json ;; *) f=$RD/$id.grade.json ;; esac
   if [ -f "$f" ] && grep -q '"verdict": *"ACCEPT"' "$f"; then echo ACCEPT; else echo HOLD; fi
+}
+
+# One parse of a file (parse only, never runs it). $1 = file, $2 = 1 for an ES module on stdin, 0 for a classic
+# script. NODE_OPTIONS and NODE_PATH are cleared, and the parse has a 30-second limit when timeout is present.
+fq_js_parse() {
+  if command -v timeout >/dev/null 2>&1; then
+    if [ "$2" = 1 ]; then timeout 30 env -u NODE_OPTIONS -u NODE_PATH node --check --input-type=module < "$1"
+    else timeout 30 env -u NODE_OPTIONS -u NODE_PATH node --check "$1"; fi
+  else
+    if [ "$2" = 1 ]; then env -u NODE_OPTIONS -u NODE_PATH node --check --input-type=module < "$1"
+    else env -u NODE_OPTIONS -u NODE_PATH node --check "$1"; fi
+  fi
+}
+
+# JavaScript syntax check (parse only, never runs the file). Each added or changed .js, .cjs or .mjs file in the
+# worktree is parsed with node --check; a file fails only when it fails both as a classic script and as an ES
+# module (fed on stdin with --input-type=module), so a module file with no package.json type still passes. .ts,
+# .tsx and .jsx are not checked. Writes <rundir>/<id>.jscheck: a first line "JS SYNTAX CHECK: ok|FAIL (n of m
+# changed JS files do not parse)", then one line per file; the first line is also logged. No node on the machine
+# means "JS SYNTAX CHECK: skipped (no node)", never a failure. Returns 0 = ok or skipped, 1 = FAIL. args: id rundir worktree
+fq_js_check() {
+  local id=$1 RD=$2 W=$3
+  local out=$RD/$id.jscheck
+  if ! command -v node >/dev/null 2>&1; then
+    echo "JS SYNTAX CHECK: skipped (no node)" > "$out"
+    fq_log "$id: JS SYNTAX CHECK: skipped (no node)"
+    return 0
+  fi
+  local -a files=()
+  local f
+  while IFS= read -r f; do
+    case $f in *.js|*.cjs|*.mjs) files+=("$f") ;; esac
+  done < <(fq_git -C "$W" status --porcelain --untracked-files=all | awk '{ if ($3 == "->") print $4; else print $2 }')
+  local -a lines=()
+  local bad=0 errf
+  errf=$(mktemp)
+  for f in "${files[@]}"; do
+    if fq_js_parse "$W/$f" 0 2> "$errf"; then lines+=("ok $f"); continue; fi
+    if fq_js_parse "$W/$f" 1 2> "$errf"; then lines+=("ok $f"); continue; fi
+    bad=$((bad + 1))
+    lines+=("FAIL $f: $(head -n 1 "$errf" | tr -cd 'A-Za-z0-9 ._:()/=-' | cut -c1-120)")
+  done
+  rm -f "$errf"
+  local first
+  if [ $bad -eq 0 ]; then first="JS SYNTAX CHECK: ok ($bad of ${#files[@]} changed JS files do not parse)"
+  else first="JS SYNTAX CHECK: FAIL ($bad of ${#files[@]} changed JS files do not parse)"; fi
+  { echo "$first"; if [ ${#files[@]} -gt 0 ]; then printf '%s\n' "${lines[@]}"; fi; } > "$out"
+  fq_log "$id: $first"
+  [ $bad -eq 0 ]
 }
 
 # Hunt checks: replay a found test on its own base and, when there is one, on the other branch.

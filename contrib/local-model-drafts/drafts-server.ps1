@@ -47,13 +47,22 @@ $script:StateDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPath
 $script:ModelUrl = Get-DraftsConf 'DRAFTS_MODEL_URL' 'http://127.0.0.1:8080'
 $script:ModelName = Get-DraftsConf 'DRAFTS_MODEL' 'local-model'
 $script:MinFreeVramMiB = [int](Get-DraftsConf 'DRAFTS_MIN_FREE_VRAM_MB' '8192')
-$script:GameVramBytes = 3GB
 $script:GameQuietMin = 10
 $script:IdleNeededSec = 1800
 $script:NightStartHour = [int](Get-DraftsConf 'DRAFTS_NIGHT_START' '21')
 $script:NightEndHour = [int](Get-DraftsConf 'DRAFTS_NIGHT_END' '6')
 $script:GameSeenFile = Join-Path $script:StateDir 'game-seen.txt'
+$script:VramStreakFile = Join-Path $script:StateDir 'vram-streak.txt'
 $script:GpuCounterWarned = $false
+
+# A positive-integer setting, or the default when unset or not a positive integer (with a warning line).
+function Get-PositiveIntConf([string]$Key, [int]$Default) {
+  $v = Get-DraftsConf $Key
+  if ($null -eq $v -or $v -eq '') { return $Default }
+  if ($v -match '^[0-9]+$' -and [int]$v -gt 0) { return [int]$v }
+  Write-Warning "$Key is not a positive integer ($v); using the default $Default"
+  return $Default
+}
 
 # The model server's key, from the file DRAFTS_MODEL_KEY_FILE when one is set (never printed), else a placeholder.
 function Get-ModelKey {
@@ -98,20 +107,31 @@ function Test-InQuiet([datetime]$Now = (Get-Date)) {
   return ($m -ge $s -or $m -lt $e)
 }
 
-# Why the model must pause for a game right now, as a one-line string, or $null when no signal shows.
+# Why the model must pause for a game right now, as a one-line string, or $null when no signal shows. The string
+# names the rule that fired (steam, vram or launcher) and the program's name, nothing more.
 # Signal 1 (Windows Steam, when DRAFTS_GAME_CHECK is not off): HKCU\Software\Valve\Steam, the value RunningAppID, a
 #           DWORD, present and non-zero.
 # Signal 2: a program other than the model's own processes (names in DRAFTS_MODEL_PROCESSES) and dwm holding more
-#           than 3 GB of dedicated graphics memory ("GPU Process Memory" counter set, summed per pid).
-# -Samples and -SteamAppId are for tests only.
+#           than DRAFTS_GAME_VRAM_GB (default 3) GB of dedicated graphics memory ("GPU Process Memory" counter
+#           set, summed per pid), seen on TWO checks in a row: the streak count lives in a small file in the state
+#           folder, so one check alone is not a signal (a brief spike must not stop the queue).
+# Signal 3: a python process whose parent chain (walk parent process IDs, at most 8 steps) reaches a name in
+#           DRAFTS_GAME_LAUNCHERS (process names and parent IDs only; never a command line).
+# -Samples, -SteamAppId, -Procs, -StreakFile and -GameVramGB are for tests only.
 function Get-GameSignal {
-  param([hashtable]$Samples, $SteamAppId, [string[]]$ModelNames)
+  param([hashtable]$Samples, $SteamAppId, [string[]]$ModelNames, [array]$Procs, [string]$StreakFile, [double]$GameVramGB)
   if ((Get-DraftsConf 'DRAFTS_GAME_CHECK' 'on') -eq 'off') { return $null }
   if (-not $ModelNames) { $ModelNames = @((Get-DraftsConf 'DRAFTS_MODEL_PROCESSES') -split '[\s,]+' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() }) }
+  if (-not $StreakFile) { $StreakFile = $script:VramStreakFile }
+  if (-not $PSBoundParameters.ContainsKey('GameVramGB')) {
+    $raw = Get-DraftsConf 'DRAFTS_GAME_VRAM_GB' '3'
+    $GameVramGB = if ($raw -match '^[0-9]+(\.[0-9]+)?$' -and [double]$raw -gt 0) { [double]$raw } else { 3.0 }
+  }
+  $limitBytes = $GameVramGB * 1GB
   $reasons = @()
   $app = if ($PSBoundParameters.ContainsKey('SteamAppId')) { $SteamAppId }
          else { try { [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Valve\Steam', 'RunningAppID', $null) } catch { $null } }
-  if ($app -is [int] -and $app -ne 0) { $reasons += "Steam is running a game (RunningAppID $app)" }
+  if ($app -is [int] -and $app -ne 0) { $reasons += "steam: game app $app" }
   $perPid = @{}; $note = $null
   if ($PSBoundParameters.ContainsKey('Samples')) {
     foreach ($k in $Samples.Keys) { $perPid[[int]$k] = @{ Name = [string]$Samples[$k].Name; Bytes = [double]$Samples[$k].Bytes } }
@@ -129,16 +149,48 @@ function Get-GameSignal {
       }
     } catch { $note = 'graphics-memory counters unreadable, relying on the Steam signal' }
   }
-  if ($note -and -not $script:GpuCounterWarned) { $script:GpuCounterWarned = $true; $reasons += $note }
+  $over = @()
   foreach ($id in ($perPid.Keys | Sort-Object)) {
     $e = $perPid[$id]
-    if ($e.Bytes -le $script:GameVramBytes) { continue }
+    if ($e.Bytes -le $limitBytes) { continue }
     if ($e.Name -ieq 'dwm' -or $ModelNames -contains $e.Name.ToLowerInvariant()) { continue }
-    $reasons += ('{0} (pid {1}) holds {2:N1} GB of graphics memory (limit {3:N0} GB)' -f $e.Name, $id, ($e.Bytes / 1GB), ($script:GameVramBytes / 1GB))
+    $over += $e
   }
-  # Only a real signal counts; the one-time counter note alone is not a game.
-  $real = @($reasons | Where-Object { $_ -ne $note })
-  if (-not $real.Count) { return $null }
+  if ($over.Count) {
+    # Two checks in a row: the first sighting only raises the streak; the second one is a signal.
+    $prev = 0
+    try { $prev = [int]((Get-Content -LiteralPath $StreakFile -ErrorAction Stop | Select-Object -First 1) -replace '[^0-9]', '') } catch { $prev = 0 }
+    try {
+      New-Item -ItemType Directory -Force (Split-Path $StreakFile) | Out-Null
+      Set-Content -LiteralPath $StreakFile -Encoding utf8 -Value ([Math]::Min($prev + 1, 2))
+    } catch {}
+    if ($prev -ge 1) { foreach ($e in $over) { $reasons += "vram: $($e.Name)" } }
+  } else {
+    try { Set-Content -LiteralPath $StreakFile -Encoding utf8 -Value 0 } catch {}
+  }
+  if ($note -and $reasons.Count -and -not $script:GpuCounterWarned) { $script:GpuCounterWarned = $true; $reasons += $note }
+  # Launcher trees: a python process under a launcher-named ancestor (at most 8 parent steps).
+  $launchers = @((Get-DraftsConf 'DRAFTS_GAME_LAUNCHERS') -split '[\s,]+' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() })
+  if ($launchers.Count) {
+    $plist = $null
+    if ($PSBoundParameters.ContainsKey('Procs')) { $plist = $Procs }
+    else {
+      try { $plist = @(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { @{ Name = $_.Name; Id = $_.ProcessId; ParentId = $_.ParentProcessId } }) } catch { $plist = @() }
+    }
+    $byId = @{}
+    foreach ($p in $plist) { if ($null -ne $p.Id) { $byId[[int]$p.Id] = $p } }
+    foreach ($p in $plist) {
+      $pname = ([string]$p.Name) -replace '\.exe$', ''
+      if ($pname -notmatch '^python(w|3)?$') { continue }
+      $cur = $p
+      for ($step = 0; $step -lt 8; $step++) {
+        if ($null -eq $cur.ParentId -or -not $byId.ContainsKey([int]$cur.ParentId)) { break }
+        $cur = $byId[[int]$cur.ParentId]
+        if ($launchers -contains (([string]$cur.Name) -replace '\.exe$', '').ToLowerInvariant()) { $reasons += "launcher: $pname"; break }
+      }
+    }
+  }
+  if (-not $reasons.Count) { return $null }
   return ($reasons -join '; ')
 }
 
