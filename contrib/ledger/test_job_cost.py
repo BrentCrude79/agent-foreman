@@ -365,7 +365,7 @@ class JobCostTest(unittest.TestCase):
         result = self.run_cli([])
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = self.rows()
-        self.assertEqual(rows["dr-x-1221"]["of_which_subagent"], "60")
+        self.assertEqual(rows["dr-x-1221"]["subagent_units"], "60")
         self.assertEqual(rows["dr-x-1221"]["direct_units"], "0")
         self.assertEqual(rows["dr-y-1222"]["direct_units"], "60")
 
@@ -456,16 +456,68 @@ class JobCostTest(unittest.TestCase):
         self.assertEqual(row["local_turns"], "2")
         self.assertEqual(row["denied_calls"], "3")
 
-    def test_local_runs_no_year_skipped(self):
+    def test_untied_calls_count_in_window_total(self):
         self.add_job("dr-x-1221")
+        big = dict(USAGE, input_tokens=1000000, output_tokens=0)
         self.write_transcript("a.jsonl", [
+            user_line("start"),
+            assistant_line("m1", "claude-opus-4", big, ["work on dr-x-1221"]),
+            user_line("next"),
+            assistant_line("m2", "claude-opus-4", dict(big, input_tokens=3000000), ["other work"]),
+        ])
+        result = self.run_cli([])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(os.path.join(self.out, "job-cost.md"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("Claude units in window: 4.0M; tied to a local job directly: 1.0M (25%)", text)
+
+    def test_subagent_units_in_markdown(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("subagents/a.jsonl", [
+            user_line("work on dr-x-1221"),
+            assistant_line("m1", "claude-opus-4", dict(USAGE, input_tokens=2000000, output_tokens=0), ["follow up"]),
+        ])
+        result = self.run_cli([])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(os.path.join(self.out, "job-cost.md"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("by a subagent's first prompt: 2.0M (100%)", text)
+        self.assertIn("| dr-x-1221 | done | 0.00 | 0.00 | 2.00 | 1 |", text)
+
+    def test_skip_older_files_is_opt_in(self):
+        self.add_job("dr-x-1221")
+        path = self.write_transcript("a.jsonl", [
             user_line("start"),
             assistant_line("m1", "claude-opus-4", USAGE, ["work on dr-x-1221"]),
         ])
-        self.write_log("fq-run.log", ["12-14 12:00 end dr-x-1221 rc=0 Outcome: ok (turns: 2, wall: 10s, changes: 1, denied tool calls: 3)"])
+        os.utime(path, (1000000000, 1000000000))
+        self.assertEqual(self.run_cli([]).returncode, 0)
+        self.assertEqual(self.rows()["dr-x-1221"]["direct_units"], "60")
+        self.assertEqual(self.run_cli(["--skip-older-files"]).returncode, 0)
+        self.assertNotIn("dr-x-1221", self.rows())
+
+    def test_negative_api_cost_ignored(self):
+        self.add_job("dr-x-1221")
+        ledger = self.write_api("api.csv", [["2026-12-14T12:00:00Z", "dr-x-1221", "-5"],
+                                            ["2026-12-14T12:00:00Z", "dr-x-1221", "2"]])
+        result = self.run_cli(["--api-ledger", ledger])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.rows()["dr-x-1221"]["api_usd"], "2.0")
+
+    def test_local_runs_year_from_window(self):
+        self.add_job("dr-x-1221")
+        line = "12-14 12:00 end dr-x-1221 rc=0 Outcome: ok (turns: 2, wall: 10s, changes: 1, denied tool calls: 3)"
+        self.write_log("fq-run-1211e.log", [line, line.replace("12-14", "12-21"), line.replace("12-14", "02-30")])
         result = self.run_cli([])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.rows()["dr-x-1221"]["local_runs"], "0")
+        self.assertEqual(self.rows()["dr-x-1221"]["local_runs"], "1")
+
+    def test_local_runs_ambiguous_year_skipped(self):
+        self.add_job("dr-x-1221")
+        self.write_log("fq-run-a.log", ["12-14 12:00 end dr-x-1221 rc=0 Outcome: ok (turns: 2, wall: 10s, changes: 1, denied tool calls: 3)"])
+        result = self.run_cli(["--since", "2025-12-13"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("dr-x-1221", self.rows())
 
     def test_known_jobs_multiple_states(self):
         self.add_job("dr-x-1221", "done")

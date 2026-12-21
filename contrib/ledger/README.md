@@ -21,6 +21,7 @@ job took, from local files only. It reads:
 python -I job_cost.py --since 2026-12-13 [--until 2026-12-20]
   --transcripts DIR --queue DIR [--out DIR] [--weights FILE]
   [--pin-names PIN1,PIN2] [--repo DIR] [--api-ledger FILE]
+  [--branch master] [--skip-older-files]
 ```
 
 `--out` defaults to `./job-cost-<since>`. `--weights FILE` (JSON with
@@ -32,7 +33,10 @@ non-negative number; any other shape is an error. `--pin-names`
 folds pin names into job families (matched case-sensitively as
 given); `-kN` continuations always fold. `--branch` (default
 `master`) selects the branch for `git log`; a non-zero `git` exit
-is an error. `--until` is exclusive and must be after `--since`.
+is an error. `--skip-older-files` skips transcripts last modified
+before `--since`. It is much faster on a large folder, but it misses
+calls in files whose modified time was changed (a restored copy, for
+example), so it is off by default. `--until` is exclusive and must be after `--since`.
 Exit 0 on success; exit 2 with one line on stderr on any bad
 input (missing or non-git `--repo`, bad `--weights`, bad window,
 symlinked `--out`, missing `--api-ledger`).
@@ -48,13 +52,15 @@ several jobs splits its units evenly. Calls by non-Claude models are
 skipped; an unknown Claude model gets weight 1.0 and is listed once
 on stderr. In a `subagents/` transcript, a call naming no job is
 attributed from the first prompt of that transcript into
-`of_which_subagent`, never as `direct`; explicit tool-input job ids
+`subagent_units`, never as `direct`; explicit tool-input job ids
 always win. Malformed transcript lines are skipped and counted on
 stderr. Local runs come from `fq-run-*.log` END lines (deduplicated,
-known jobs only): the year comes from a full date in the line or
-from the log file name, and a line with neither is skipped, never
-guessed. Totals are sums of the rounded per-column values, so rows
-reconcile.
+known jobs only): the year comes from a full date in the line, from
+the log file name, or from the window when the date fits it in exactly
+one year. Any other line is skipped, never guessed. Log times are read
+in the time zone of `--since` (UTC when it has none). "Claude units in
+window" covers every counted Claude call, tied to a job or not; the
+direct, carried and subagent totals are sums of the rounded rows.
 
 ## Output
 
@@ -63,7 +69,7 @@ reconcile.
 Example `job-cost.csv`:
 
 ```
-job,queue_state,direct_units,carried_units,of_which_subagent,calls,first_utc,last_utc,master_commits,master_lines_added,local_runs,local_turns,denied_calls,api_usd
+job,queue_state,direct_units,carried_units,subagent_units,calls,first_utc,last_utc,master_commits,master_lines_added,local_runs,local_turns,denied_calls,api_usd
 dr-x-1221,done,60,60,0,2,12-14 12:00,12-14 12:00,0,0,0,0,0,0.0
 ```
 
@@ -72,11 +78,11 @@ Example `job-cost.md` excerpt:
 ```
 # Per-job Claude cost, local-queue jobs, 2026-12-13 to 2026-12-20
 
-Transcript files read: 1. Claude units in window: 0.0M; tied to a local job directly: 0.0M (50%), by carry within a turn: 0.0M (50%).
+Transcript files read: 1. Claude units in window: 0.0M; tied to a local job directly: 0.0M (50%), by carry within a turn: 0.0M (50%), by a subagent's first prompt: 0.0M (0%).
 
-| job | state | direct M | carried M | calls | master commits | lines added | local runs | denied calls | api_usd |
-|---|---|---|---|---|---|---|---|---|---|
-| dr-x-1221 | done | 0.00 | 0.00 | 2 | 0 | 0 | 0 | 0 | 0.00 |
+| job | state | direct M | carried M | subagent M | calls | master commits | lines added | local runs | denied calls | api_usd |
+|---|---|---|---|---|---|---|---|---|---|---|
+| dr-x-1221 | done | 0.00 | 0.00 | 0.00 | 2 | 0 | 0 | 0 | 0 | 0.00 |
 ```
 
 ## Known limits

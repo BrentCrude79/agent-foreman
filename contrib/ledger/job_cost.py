@@ -25,12 +25,15 @@ times the model weight (opus 1.0, sonnet 0.6, haiku 0.2, fable 1.0).
 Usage: python -I job_cost.py --since 2026-12-13 [--until 2026-12-20]
   --transcripts DIR --queue DIR [--out DIR] [--weights FILE]
   [--pin-names PIN1,PIN2] [--repo DIR] [--api-ledger FILE] [--branch master]
+  [--skip-older-files]
 Writes job-cost.csv and job-cost.md in --out (default ./job-cost-<since>).
 Locations come from flags or, failing that, AF_TRANSCRIPTS, AF_QUEUE,
 AF_REPO and AF_API_LEDGER. No machine-specific default is used.
 --until is exclusive. --api-ledger adds an api_usd column per job
 family for rows in [since, until). Exit 0 on success, 2 on any bad
-input (one line on stderr, no traceback). Known limits: streaming
+input (one line on stderr, no traceback). --skip-older-files skips
+transcripts last modified before --since: much faster, but it misses
+calls in files whose modified time was changed. Known limits: streaming
 duplicates keep the first line timestamp, and file order (not
 chronology) decides carry within a file.
 """
@@ -241,7 +244,7 @@ def user_text(message):
     return ""
 
 
-def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weights=WEIGHTS):
+def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weights=WEIGHTS, skip_older=False):
     families = set(family(j, pin_names) for j in known)
     files = []
     for current, dirs, names in os.walk(transcripts_dir, followlinks=False):
@@ -264,6 +267,8 @@ def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weight
         sub_ids = []
         first_turn_seen = False
         try:
+            if skip_older and os.path.getmtime(f) < since.timestamp():
+                continue
             fh = open(f, encoding="utf-8", errors="replace")
         except OSError:
             continue
@@ -297,7 +302,6 @@ def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weight
                     skipped += 1
                     continue
                 mid = message.get("id")
-                timestamp = message.get("timestamp") if "timestamp" in o else o.get("timestamp")
                 t = parse_ts(o.get("timestamp"))
                 model = message.get("model")
                 usage = message.get("usage")
@@ -312,7 +316,7 @@ def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weight
                     calls[mid] = {"t": t, "ids": [], "model": model, "u": usage, "out": -1}
                     order.append(("call", mid))
                 c = calls[mid]
-                for b in content:
+                for b in content if since <= c["t"] < until else ():
                     if b.get("type") == "tool_use":
                         for j in ids_in(json.dumps(b.get("input")), families, pin_names):
                             if j not in c["ids"]:
@@ -333,6 +337,7 @@ def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weight
                 continue
             if is_unknown_claude(c["model"], weights):
                 unknown.add(c["model"])
+            tot["all"] += units
             if c["ids"]:
                 ids, how = c["ids"], "direct"
             elif sub and sub_ids:
@@ -341,7 +346,6 @@ def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weight
                 ids, how = carry, "carried"
             else:
                 continue
-            tot["all"] += units
             tot[how] += units
             for j in ids:
                 r = rec[j]
@@ -371,7 +375,7 @@ def api_costs(since, until, api_ledger, families=(), pin_names=()):
                     cost = float(value)
                 except Exception:
                     continue
-                if math.isfinite(cost):
+                if math.isfinite(cost) and cost >= 0:
                     break
                 cost = None
             if cost is None:
@@ -447,19 +451,25 @@ def local_runs(since, until, queue_dir, pin_names=(), known_families=None):
                 if not m:
                     continue
                 date_text, hh, mi, jid, turns, den = m.groups()
+                year_match = YEAR_IN_NAME.search(name)
                 if len(date_text.split("-")) == 3:
                     year, month, daynum = (int(v) for v in date_text.split("-"))
+                    years = [year]
                 else:
-                    year_match = YEAR_IN_NAME.search(name)
-                    if not year_match:
-                        continue
-                    year = int(year_match.group(1))
                     month, daynum = (int(v) for v in date_text.split("-"))
-                try:
-                    t = datetime(year, month, daynum, int(hh), int(mi), tzinfo=since.tzinfo)
-                except ValueError:
-                    continue
-                if not (since <= t < until):
+                    if year_match:
+                        years = [int(year_match.group(1))]
+                    else:
+                        years = range(since.year, until.astimezone(since.tzinfo).year + 1)
+                fits = 0
+                for year in years:
+                    try:
+                        t = datetime(year, month, daynum, int(hh), int(mi), tzinfo=since.tzinfo)
+                    except ValueError:
+                        continue
+                    if since <= t < until:
+                        fits += 1
+                if fits != 1:
                     continue
                 if not ID_PATTERN.match(jid):
                     print("warning: skipping invalid job id: " + jid, file=sys.stderr)
@@ -510,6 +520,7 @@ def main(argv=None):
     ap.add_argument("--weights")
     ap.add_argument("--pin-names", default="")
     ap.add_argument("--branch", default="master")
+    ap.add_argument("--skip-older-files", action="store_true")
     a = ap.parse_args(argv)
     transcripts = a.transcripts or os.environ.get("AF_TRANSCRIPTS")
     if not transcripts or not os.path.isdir(transcripts):
@@ -564,8 +575,11 @@ def main(argv=None):
         fail("--out contains a symlinked output file")
     known = known_jobs(queue_dir)
     families = set(family(j, pin_names) for j in known)
-    rec, tot, nf, skipped, unknown = scan(since, until, known, transcripts, pin_names, rates, weights)
-    api = api_costs(since, until, api_ledger, families, pin_names) if api_ledger else {}
+    rec, tot, nf, skipped, unknown = scan(since, until, known, transcripts, pin_names, rates, weights, a.skip_older_files)
+    try:
+        api = api_costs(since, until, api_ledger, families, pin_names)
+    except OSError:
+        fail("--api-ledger cannot be read: " + api_ledger)
     commit_fams = sorted(set(families) | set(rec))
     try:
         lines = commit_lines(since, until, commit_fams, repo, a.branch)
@@ -594,7 +608,7 @@ def main(argv=None):
     with open(os.path.join(out, "job-cost.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["job", "queue_state", "direct_units", "carried_units",
-                    "of_which_subagent", "calls", "first_utc", "last_utc",
+                    "subagent_units", "calls", "first_utc", "last_utc",
                     "master_commits", "master_lines_added", "local_runs",
                     "local_turns", "denied_calls", "api_usd"])
         for row in rows:
@@ -602,16 +616,17 @@ def main(argv=None):
     direct_total = sum(r[2] for r in rows)
     carried_total = sum(r[3] for r in rows)
     sub_total = sum(r[4] for r in rows)
-    all_total = direct_total + carried_total + sub_total
+    all_total = tot["all"]
     direct_pct = 100 * direct_total / all_total if all_total else 0
     carried_pct = 100 * carried_total / all_total if all_total else 0
+    sub_pct = 100 * sub_total / all_total if all_total else 0
     with open(os.path.join(out, "job-cost.md"), "w", encoding="utf-8") as fh:
         fh.write("# Per-job Claude cost, local-queue jobs, " + a.since + " to " + (a.until or "now") + chr(10) + chr(10))
-        fh.write("Transcript files read: " + str(nf) + ". Claude units in window: " + format(all_total / 1e6, ".1f") + "M; tied to a local job directly: " + format(direct_total / 1e6, ".1f") + "M (" + format(direct_pct, ".0f") + "%), by carry within a turn: " + format(carried_total / 1e6, ".1f") + "M (" + format(carried_pct, ".0f") + "%)." + chr(10) + chr(10))
-        fh.write("| job | state | direct M | carried M | calls | master commits | lines added | local runs | denied calls | api_usd |" + chr(10))
-        fh.write("|---|---|---|---|---|---|---|---|---|---|" + chr(10))
+        fh.write("Transcript files read: " + str(nf) + ". Claude units in window: " + format(all_total / 1e6, ".1f") + "M; tied to a local job directly: " + format(direct_total / 1e6, ".1f") + "M (" + format(direct_pct, ".0f") + "%), by carry within a turn: " + format(carried_total / 1e6, ".1f") + "M (" + format(carried_pct, ".0f") + "%), by a subagent's first prompt: " + format(sub_total / 1e6, ".1f") + "M (" + format(sub_pct, ".0f") + "%)." + chr(10) + chr(10))
+        fh.write("| job | state | direct M | carried M | subagent M | calls | master commits | lines added | local runs | denied calls | api_usd |" + chr(10))
+        fh.write("|---|---|---|---|---|---|---|---|---|---|---|" + chr(10))
         for r in rows[:80]:
-            fh.write("| " + md_cell(r[0]) + " | " + md_cell(r[1]) + " | " + format(r[2] / 1e6, ".2f") + " | " + format(r[3] / 1e6, ".2f") + " | " + str(r[5]) + " | " + str(r[8]) + " | " + str(r[9]) + " | " + str(r[10]) + " | " + str(r[12]) + " | " + format(r[13], ".2f") + " |" + chr(10))
+            fh.write("| " + md_cell(r[0]) + " | " + md_cell(r[1]) + " | " + format(r[2] / 1e6, ".2f") + " | " + format(r[3] / 1e6, ".2f") + " | " + format(r[4] / 1e6, ".2f") + " | " + str(r[5]) + " | " + str(r[8]) + " | " + str(r[9]) + " | " + str(r[10]) + " | " + str(r[12]) + " | " + format(r[13], ".2f") + " |" + chr(10))
         fh.write(chr(10) + "## Denied tool calls per local run, by day" + chr(10) + chr(10) + "| day | runs | denied | per run |" + chr(10) + "|---|---|---|---|" + chr(10))
         for k in sorted(lday):
             n, dn = lday[k]
@@ -619,7 +634,7 @@ def main(argv=None):
     print("skipped " + str(skipped) + " malformed transcript line(s)", file=sys.stderr)
     for model in sorted(unknown):
         print("warning: unknown claude model " + model + " (weight 1.0)", file=sys.stderr)
-    print("files " + str(nf) + "; all " + format(all_total / 1e6, ".1f") + "M direct " + format(direct_total / 1e6, ".1f") + "M carried " + format(carried_total / 1e6, ".1f") + "M; jobs " + str(len(rows)) + "; out " + out)
+    print("files " + str(nf) + "; all " + format(all_total / 1e6, ".1f") + "M direct " + format(direct_total / 1e6, ".1f") + "M carried " + format(carried_total / 1e6, ".1f") + "M subagent " + format(sub_total / 1e6, ".1f") + "M; jobs " + str(len(rows)) + "; out " + out)
 
 
 if __name__ == "__main__":
