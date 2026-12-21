@@ -15,8 +15,8 @@ ok() { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
 
 # The function under test, taken from the runner as written.
-eval "$(sed -n '/^fq_continue() {/,/^}/p' "$RUNNER")"
-type fq_continue > /dev/null 2>&1 || { echo "FAIL: fq_continue not found in $RUNNER"; exit 1; }
+eval "$(sed -n '/^fq_continue() {/,/^}/p; /^fq_commit_draft() {/,/^}/p; /^fq_save_cutoff() {/,/^}/p' "$RUNNER")"
+type fq_continue fq_commit_draft > /dev/null 2>&1 || { echo "FAIL: fq_continue or fq_commit_draft not found in $RUNNER"; exit 1; }
 # ... and the lib's git wrapper and .git check it calls
 LIB=${LIB:-$HERE/drafts-lib.sh}
 eval "$(sed -n -e '/^fq_git() {/p' -e '/^fq_wt_git_ok() {/,/^}/p' "$LIB")"

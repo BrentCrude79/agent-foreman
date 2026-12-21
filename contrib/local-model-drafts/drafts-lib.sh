@@ -31,7 +31,17 @@ fq_wt_git_ok() {  # $1 = worktree path
 
 fq_cleanup_wt() {  # $1 = job id
   [ "$DRY" = 1 ] && return 0
-  fq_git -C "$REPO" worktree remove --force "$(fq_wt_path "$1")" >> "$LOGFILE" 2>&1
+  local W; W=$(fq_wt_path "$1")
+  if ! fq_git -C "$REPO" worktree remove --force "$W" >> "$LOGFILE" 2>&1; then
+    # Retry a failed remove once; a dead checkout folder is deleted only under the runner's own prefix.
+    fq_git -C "$REPO" worktree remove --force "$W" >> "$LOGFILE" 2>&1 || {
+      case $W in
+        */..|*/../*) fq_log "dead checkout folder $W has a .. part; left alone" ;;
+        "$REPO"/.claude/worktrees/cc-fq-*) [ -d "$W" ] && rm -rf "$W" && fq_log "cleaned dead checkout folder $W" ;;
+        *) fq_log "dead checkout folder $W is outside the worktree prefix; left alone" ;;
+      esac
+    }
+  fi
   fq_git -C "$REPO" branch -D "worker/cc-fq-$1" >> "$LOGFILE" 2>&1
   return 0
 }
@@ -82,6 +92,19 @@ fq_got() {
   esac
 }
 
+# Read-only review collection (CG-9): 0 = collect, 1 = hold. Prints the reason when holding.
+# args: id rc log report
+fq_review_ok() {
+  local id=$1 rc=$2 log=$3 report=$4
+  if fq_has_changes "$id" "$log"; then echo "changes in the worktree"; return 1; fi
+  case $rc in 0|3) ;; *) echo "exit code $rc"; return 1 ;; esac
+  grep -a -q -E '^Outcome: (ok|no_changes)( |$)' "$log" || { echo "no Outcome ok or no_changes line"; return 1; }
+  if grep -a -q -i 'API error' "$log" || grep -a -q -i 'API error' "$report"; then echo "an API error line"; return 1; fi
+  # A verdict line: "Verdict: x", or a FOUND:/NOTHING: line, after any leading markdown marks (quote, list, bold, code).
+  sed -E 's/^[[:space:]>#*`-]+//' "$report" | grep -a -q -E '^(Verdict(\*\*)?:(\*\*)?[[:space:]]*[^[:space:]]+|(FOUND|NOTHING)(\*\*)?:)' ||
+    { echo "no verdict line in the report"; return 1; }
+  return 0
+}
 # Static safety-gate check of the worktree's files before any of its code runs. 0 = fine.
 fq_file_gate() {  # $1 id, $2 out file
   [ "$DRY" = 1 ] && { [ -n "${DRAFTS_FGATE_FAIL:-}" ] && { echo "refused (stub)" > "$2"; return 1; }; echo ok > "$2"; return 0; }
@@ -165,6 +188,7 @@ fq_verdict() {
 fq_hunt_checks() {
   local id=$1 base=$2 pkg=$3 other=$4 re=$5 RD=$6 got=$7
   local W; W=$(fq_wt_path "$id")
+  if [ "${GATE_GAME:-0}" = 1 ]; then { echo "== verdict"; echo "$got"; echo "== deferred: game signal on; replay waits"; } > "$RD/$id.checks"; return 0; fi
   if [ "$DRY" = 1 ]; then { echo "== verdict"; echo "$got"; echo "== (dry run: no replay)"; } > "$RD/$id.checks"; return 0; fi
   if ! fq_wt_git_ok "$W"; then
     { echo "== verdict"; echo "$got"; echo "== its .git does not point into the repository: no replay"; } > "$RD/$id.checks"
