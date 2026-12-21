@@ -89,14 +89,19 @@ fi
 DIRW=${DIR//\//\\}
 TESTENV=
 [ -n "${DRAFTS_REMOTE_TEST_ENV:-}" ] && TESTENV=" -TestEnv '$DRAFTS_REMOTE_TEST_ENV'"   # checked above
+# Wait for the shared job.lock on the remote host, in seconds: a whole number 0-14400, default 0.
+LOCKWAIT=${DRAFTS_REMOTE_LOCK_WAIT:-0}
+case $LOCKWAIT in ''|*[!0-9]*|??????*) echo "bad DRAFTS_REMOTE_LOCK_WAIT: using 0"; LOCKWAIT=0 ;; esac
+[ "$LOCKWAIT" -le 14400 ] || { echo "bad DRAFTS_REMOTE_LOCK_WAIT: using 0"; LOCKWAIT=0; }
 # The remote side runs as an inline script block inside -EncodedCommand, never as a .ps1 file: the execution
 # policy is never bypassed. The block is this folder's run-go.ps1, sent fresh with every run.
 RUNNER="$HERE/run-go.ps1"
 [ -s "$RUNNER" ] || { echo "missing $RUNNER"; exit 2; }
 PS="& {
 $(tr -d '\r' < "$RUNNER")
-} -Label '$LABEL' -ArgsB64 '$ARGS_B64' -Dir '$DIRW'$CGO$TESTENV; exit \$LASTEXITCODE"
+} -Label '$LABEL' -ArgsB64 '$ARGS_B64' -Dir '$DIRW'$CGO$TESTENV -LockWait '$LOCKWAIT'; exit \$LASTEXITCODE"
 ssh -q "$HOST" "powershell -NoProfile -EncodedCommand $(printf '%s' "$PS" | enc)" 2>&1 | quiet | tee "$LOG"
 code=${PIPESTATUS[0]}
 echo "remote-gotest: ssh exit=$code (log $LOG)"
+if [ "$code" = 4 ]; then echo "remote host busy: retry later"; fi
 exit "$code"

@@ -18,13 +18,98 @@ param(
   [Parameter(Mandatory)][string]$Label,
   [Parameter(Mandatory)][string]$Nonce,
   [string]$ArgsB64 = '',
-  [string]$FlipB64 = ''
+  [string]$FlipB64 = '',
+  # Seconds to wait for the shared job.lock (whole number 0-14400, default 0); anything else falls back to 0.
+  [string]$LockWait = '0'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+# The shared job.lock under $root: one per remote test machine, so runs from any queue take turns. Same protocol
+# as run-go.ps1 (folder creation is the atomic take, owner.txt "lane=grade ... pid=... start=...", stale rules,
+# .break folder for removers). Acquire-Lock sets $script:lockMade; Done frees the lock this run made.
+$script:lockMade = $null
+function Test-LockStale {
+  param([string]$Owner, $Made)
+  $hp = 0
+  if ($Owner -match 'pid=(\d+)') { $hp = [int]$Matches[1] }
+  if ($hp -le 0) {
+    if ($Owner) { return $false }
+    if ($Made) { return ((Get-Date) - $Made).TotalSeconds -gt 120 }
+    return $false
+  }
+  $since = $Made
+  if ($Owner -match 'start=(\S+)') { try { $since = [datetime]::Parse($Matches[1]) } catch {} }
+  $hproc = Get-Process -Id $hp -ErrorAction SilentlyContinue
+  if ($hproc) {
+    try { if ($since -and $hproc.StartTime -gt $since.AddSeconds(5)) { return $true } } catch {}
+    return $false
+  }
+  try { $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$hp" -ErrorAction Stop | Select-Object ProcessId, CreationDate) } catch { return $false }
+  foreach ($k in $kids) { if (-not $since -or $k.CreationDate -ge $since.AddSeconds(-5)) { return $false } }
+  return $true
+}
+function Remove-StaleLock {
+  param([string]$LockPath, [string]$Owner, $Made)
+  $brk = $LockPath + '.break'
+  try { New-Item -ItemType Directory -Path $brk -ErrorAction Stop | Out-Null } catch {
+    try { if (((Get-Date) - (Get-Item -LiteralPath $brk).CreationTime).TotalSeconds -gt 60) {
+      Remove-Item -Recurse -Force -LiteralPath $brk -ErrorAction SilentlyContinue } } catch {}
+    return $false
+  }
+  try {
+    $o2 = "$(Get-Content -Raw (Join-Path $LockPath 'owner.txt') -ErrorAction SilentlyContinue)".Trim()
+    $m2 = $null; try { $m2 = (Get-Item -LiteralPath $LockPath).CreationTime } catch {}
+    if ($m2 -and $m2 -eq $Made -and $o2 -eq $Owner -and (Test-LockStale $o2 $m2)) {
+      Remove-Item -Recurse -Force -LiteralPath $LockPath -ErrorAction SilentlyContinue
+    }
+  } finally { Remove-Item -Recurse -Force -LiteralPath $brk -ErrorAction SilentlyContinue }
+  return (-not (Test-Path -LiteralPath $LockPath))
+}
+function Acquire-Lock {
+  param([string]$Root, [string]$Lane, [string]$Label, [int]$WaitSeconds)
+  $lock = Join-Path $Root 'job.lock'
+  $script:lockMade = $null
+  $waited = 0; $quick = 0
+  while ($true) {
+    try { New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null; break } catch {}
+    $o = "$(Get-Content -Raw (Join-Path $lock 'owner.txt') -ErrorAction SilentlyContinue)".Trim()
+    $made = $null; try { $made = (Get-Item -LiteralPath $lock).CreationTime } catch {}
+    if (-not $made -and $quick -lt 5) { $quick++; continue }
+    if ($made -and (Test-LockStale $o $made) -and (Remove-StaleLock $lock $o $made)) {
+      Write-Output "job-lock: stale lock ($o) removed"; continue
+    }
+    if ($waited -ge $WaitSeconds) { Write-Output "job-lock: held by $o; retry later"; return $false }
+    if ($waited % 600 -eq 0) { Write-Output "job-lock: waiting for $o" }
+    $step = [Math]::Min(5, $WaitSeconds - $waited); if ($step -le 0) { $step = 5 }
+    Start-Sleep -Seconds $step; $waited += $step
+  }
+  $script:lockMade = (Get-Item -LiteralPath $lock).CreationTime
+  "lane=$Lane label=$Label pid=$PID start=$(Get-Date -Format s)" | Set-Content (Join-Path $lock 'owner.txt')
+  return $true
+}
+function Release-Lock {
+  param([string]$LockPath, $Made)
+  $m = $null; try { $m = (Get-Item -LiteralPath $LockPath).CreationTime } catch {}
+  if ($m -and $Made -and $m -eq $Made) {
+    Remove-Item -Recurse -Force -LiteralPath $LockPath -ErrorAction SilentlyContinue; return $true
+  }
+  return $false
+}
+function Get-LockWait {
+  param([string]$Raw)
+  if ($Raw -match '^[0-9]+$' -and $Raw.Length -le 5) {
+    $v = [int]$Raw
+    if ($v -ge 0 -and $v -le 14400) { return $v }
+  }
+  Write-Output "job-lock: bad wait '$Raw'; using 0"
+  return 0
+}
 if ($Nonce -cnotmatch '^[0-9a-f]{16,64}$') { Write-Output 'remote-grade: bad nonce'; exit 97 }
-function Done([int]$c) { Write-Output "remote-grade-exit=$c $Nonce"; exit $c }
+function Done([int]$c) {
+  if ($script:lockMade -and $root) { Release-Lock (Join-Path $root 'job.lock') $script:lockMade | Out-Null; $script:lockMade = $null }
+  Write-Output "remote-grade-exit=$c $Nonce"; exit $c
+}
 function Fail([string]$why) { Write-Output "remote-grade: $why"; Done 97 }
 if ($Label -cnotmatch '^[A-Za-z0-9._-]{1,80}$') { Fail 'bad label' }
 $root = Join-Path $env:USERPROFILE 'agent-foreman-build'
@@ -59,6 +144,11 @@ function Restore-Flip {
   } catch { Fail "restore: $($_.Exception.Message)" }
 }
 
+# Dot-sourced (tests): define the lock functions only.
+if ($MyInvocation.InvocationName -eq '.') { return }
+$lockWait = (Get-LockWait $LockWait | Select-Object -Last 1)
+Acquire-Lock $root 'grade' $Label $lockWait | Out-Null
+if (-not $script:lockMade) { Done 4 }
 if ($Mode -eq 'clean') {
   try {
     if (Test-Path -LiteralPath $run) { [IO.Directory]::Delete($run, $true) }

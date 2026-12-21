@@ -345,6 +345,17 @@ def unit_fixtest():
             check(run([(1, "vet: x")]) == 10 and wrote() == ["vet"] and FakeRemote.calls[-1] == "closed", "fixtest vet")
             check(run([(0, ""), (1, "--- FAIL: TestF")]) == 11 and wrote() == ["vet", "named"], "fixtest named")
             check(run([(0, ""), (0, ""), (1, "FAIL\tx")]) == 12 and wrote() == ["vet", "named", "pkgtest"], "fixtest pkg")
+            # Exit 4 is the shared job.lock held: a Held result, closed, never a test failure.
+            try:
+                remote_grade.Remote._ok(4, "job-lock: held by lane=gotest")
+                check(False, "_ok(4) did not raise Held")
+            except remote_grade.Held:
+                check(True, "")
+            try:
+                run([(4, "job-lock: held by lane=gotest")])
+                check(False, "fixtest held: no Held")
+            except remote_grade.Held:
+                check(FakeRemote.calls[-1] == "closed", "fixtest held: not closed: %r" % FakeRemote.calls)
             for answers, why in (([(0, ""), (1, "FAIL x [setup failed]")], "setup"),
                                  ([remote_grade.HostDown("ssh exit 255")], "host down")):
                 try:

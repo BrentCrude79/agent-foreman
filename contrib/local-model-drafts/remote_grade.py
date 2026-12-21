@@ -79,6 +79,7 @@ def skip_re():
     return re.compile(skip_pattern(), re.I)
 NOISE = re.compile(r"post-quantum|store now|upgraded|CLIXML|<Objs|</Objs>")
 RUNNER_FAIL = 97  # grade-go.ps1 refused or failed
+HELD = 4          # the shared job.lock is held: retry later, never a test failure
 SSH_FAIL = 255    # ssh could not connect
 TIMEOUT = 124     # the ssh client was killed after the timeout
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
@@ -89,6 +90,10 @@ SETUP_FAIL = re.compile(r"\[setup failed\]|no required module provides|missing g
 
 class HostDown(Exception):
     """The remote host, ssh, scp or the runner failed; the tests themselves were not judged."""
+
+
+class Held(Exception):
+    """The shared job.lock is held by another run (exit HELD); retry later, never a test failure."""
 
 
 def label_for(job):
@@ -220,6 +225,8 @@ class Remote:
 
     @staticmethod
     def _ok(rc, out):
+        if rc == HELD:
+            raise Held(out.strip()[-160:] or "exit %d" % rc)
         if rc in (SSH_FAIL, RUNNER_FAIL, TIMEOUT):
             raise HostDown(out.strip()[-160:] or "exit %d" % rc)
         return rc, out
@@ -272,6 +279,8 @@ def fixtest(wt, job, pkg, run_re, rd):
     try:
         for code, ext, _ in FIX_STEPS:
             rc, out = remote.go(args[ext], timeout=1500)
+            if rc == HELD:
+                raise Held(out.strip()[-160:] or "job-lock held")
             if rc != 0 and SETUP_FAIL.search(out):
                 raise HostDown("go setup failed on the remote host: " + out.strip().splitlines()[-1][:120])
             with open(os.path.join(rd, "%s.%s" % (job, ext)), "w", encoding="utf-8", newline="\n") as f:
@@ -290,6 +299,9 @@ def main(argv):
     wt, job, pkg, run_re, rd = argv[1:]
     try:
         code = fixtest(wt, job, pkg, run_re, rd)
+    except Held as e:  # the shared job.lock is held: retry later, never a test failure
+        print("held: remote host busy: %s" % " ".join(str(e).split())[:200])
+        return HELD
     except Exception as e:  # HostDown or anything else: the caller checks locally
         print("HOSTDOWN %s: %s" % (type(e).__name__, " ".join(str(e).split())[:200]))
         return 3
