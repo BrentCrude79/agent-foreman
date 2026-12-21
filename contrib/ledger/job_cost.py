@@ -3,29 +3,41 @@
 For every Claude call (main sessions and subagents) in the window, find the
 local-queue jobs it worked on:
   direct  - a known job id appears in the call's tool inputs;
-  carried - the call names no job, but an earlier call in the same turn of
-            the same session did (a turn ends at the next real user or
-            peer message). Carried units are kept apart so a reader can
-            use the direct figure alone as the lower bound.
-A call naming several jobs splits its units evenly. Calls by local or
-outside models are skipped. Job families fold continuations and pins:
+  carried - the call names no job, but an earlier counted Claude call in
+            the same turn of the same session did (a turn ends at the
+            next real user or peer message). User prompts and
+            non-counted calls never set carry. Carried units are kept
+            apart so a reader can use the direct figure alone as the
+            lower bound.
+  sub     - a call in a subagents transcript naming no job, attributed
+            from the first prompt of that subagent transcript. Explicit
+            tool-input job ids always win over this attribution, and
+            sub units never count as direct.
+A call naming several jobs splits its units evenly. Calls by non-Claude
+models are skipped; an unknown Claude model gets weight 1.0 and is
+reported once on stderr. Job families fold continuations and pins:
 dr-x-1221-k2 and dr-x-PIN1-1221 count under dr-x-1221 when PIN1 is given
-with --pin-names.
+with --pin-names. Pin names are matched case-sensitively as given.
 
 Units: input 1, cache write 1.25, cache read 0.1, output 5 per token,
 times the model weight (opus 1.0, sonnet 0.6, haiku 0.2, fable 1.0).
 
 Usage: python -I job_cost.py --since 2026-12-13 [--until 2026-12-20]
   --transcripts DIR --queue DIR [--out DIR] [--weights FILE]
-  [--pin-names PIN1,PIN2] [--repo DIR] [--api-ledger FILE]
+  [--pin-names PIN1,PIN2] [--repo DIR] [--api-ledger FILE] [--branch master]
 Writes job-cost.csv and job-cost.md in --out (default ./job-cost-<since>).
 Locations come from flags or, failing that, AF_TRANSCRIPTS, AF_QUEUE,
 AF_REPO and AF_API_LEDGER. No machine-specific default is used.
+--until is exclusive. --api-ledger adds an api_usd column per job
+family for rows in [since, until). Exit 0 on success, 2 on any bad
+input (one line on stderr, no traceback). Known limits: streaming
+duplicates keep the first line timestamp, and file order (not
+chronology) decides carry within a file.
 """
 import argparse
 import csv
-import glob
 import json
+import math
 import os
 import re
 import subprocess
@@ -36,289 +48,431 @@ from datetime import datetime, timezone
 RATES = (1.0, 1.25, 0.1, 5.0)
 WEIGHTS = {"opus": 1.0, "sonnet": 0.6, "haiku": 0.2, "fable": 1.0}
 QUEUE_SUBFOLDERS = ("done", "held", "pending", "running", "cancelled", "failed")
-ID_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{4,}")
+ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+ID_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 END_LINE = re.compile(
-    r"^(\d\d)-(\d\d) (\d\d):(\d\d) end (\S+) rc=\S+ Outcome: \S+ "
-    r"\(turns: (\d*), wall: \d+s, changes: \S+, denied tool calls: (\d+)\)"
+    r"^((?:[0-9]{4}-[0-9][0-9]-[0-9][0-9])|(?:[0-9][0-9]-[0-9][0-9])) "
+    r"([0-9][0-9]):([0-9][0-9]) end ([^ ]+) rc=[^ ]+ Outcome: [^ ]+ "
+    r"\(turns: ([0-9]*), wall: [0-9]+s, changes: [^ ]+, denied tool calls: ([0-9]+)\)"
 )
+YEAR_IN_NAME = re.compile(r"(20[0-9][0-9]|19[0-9][0-9])")
+SUFFIXES = (".md", ".job", ".log", ".out", ".report")
+
+
+def fail(message):
+    print("error: " + message, file=sys.stderr)
+    sys.exit(2)
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def family(jid, pin_names=()):
-    j = re.sub(r"-k\d+$", "", jid)
-    for pin in pin_names:
-        if pin:
-            j = re.sub(r"-" + re.escape(pin) + r"(?=-|$)", "", j)
-    j = re.sub(r"-k\d+$", "", j)
-    return j
+    pins = set(pin_names)
+    parts = jid.split("-")
+    changed = True
+    while changed:
+        changed = False
+        new_parts = []
+        for part in parts:
+            if part and len(part) > 1 and part[0] == "k" and part[1:].isdigit():
+                changed = True
+                continue
+            if part in pins:
+                changed = True
+                continue
+            new_parts.append(part)
+        parts = new_parts
+    return "-".join(parts)
 
 
 def known_jobs(queue_dir):
     ids = {}
-    for sub in QUEUE_SUBFOLDERS:
-        for f in glob.glob(os.path.join(queue_dir, sub, "*.job")):
+    for current, dirs, files in os.walk(queue_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current, d))]
+        state = os.path.basename(current)
+        if state not in QUEUE_SUBFOLDERS:
+            continue
+        for name in sorted(files):
+            if not name.endswith(".job"):
+                continue
+            path = os.path.join(current, name)
+            if os.path.islink(path):
+                continue
             try:
-                with open(f, encoding="utf-8", errors="replace") as fh:
+                with open(path, encoding="utf-8", errors="replace") as fh:
                     first = fh.readline().split()
-                if first:
-                    ids[first[0]] = sub
             except OSError:
-                pass
+                continue
+            if not first:
+                continue
+            jid = first[0]
+            if not ID_PATTERN.match(jid):
+                print("warning: skipping invalid job id: " + jid, file=sys.stderr)
+                continue
+            ids.setdefault(jid, set()).add(state)
     return ids
 
 
 def weight(model, weights=WEIGHTS):
-    m = (model or "").lower()
-    if "claude" not in m and not any(k in m for k in weights):
+    if not isinstance(model, str) or not model.lower().startswith("claude"):
         return None
+    m = model.lower()
     for k, w in weights.items():
         if k in m:
             return w
     return 1.0
 
 
-def parse_ts(s):
+def is_unknown_claude(model, weights=WEIGHTS):
+    if not isinstance(model, str) or not model.lower().startswith("claude"):
+        return False
+    m = model.lower()
+    return not any(k in m for k in weights)
+
+
+def parse_ts(value):
+    if not isinstance(value, str):
+        return None
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except Exception:
         return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
-def ids_in(text, known, pin_names=()):
+def ids_in(text, families, pin_names=()):
+    if not isinstance(text, str):
+        return []
+    fam_set = set(families)
     out = []
-    for tok in ID_TOKEN.findall(text or ""):
-        t = tok
-        if "/" in t:
-            t = t.rsplit("/", 1)[-1]
-        for c in (t,):
-            c2 = re.sub(r"\.(md|job|log|out|report)$", "", c)
-            if c2 in known:
-                f = family(c2, pin_names)
-                if f not in out:
-                    out.append(f)
+    for tok in ID_TOKEN.findall(text):
+        cand = tok.rstrip(".,;:!?)]}\"'")
+        for suffix in SUFFIXES:
+            if cand.lower().endswith(suffix):
+                cand = cand[:-len(suffix)]
                 break
+        f = family(cand, pin_names)
+        if f in fam_set and f not in out:
+            out.append(f)
     return out
 
 
 def is_turn_start(o):
-    if o.get("type") != "user" or o.get("isMeta"):
+    if not isinstance(o, dict) or o.get("type") != "user" or o.get("isMeta"):
         return False
-    c = o.get("message", {}).get("content")
-    if isinstance(c, str):
+    message = o.get("message")
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
         return True
-    if isinstance(c, list):
-        return any(isinstance(b, dict) and b.get("type") == "text" for b in c)
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                return True
     return False
 
 
 def load_weights(path):
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    rates = tuple(data.get("rates", RATES))
-    if len(rates) != 4:
-        raise ValueError("weights file rates must have exactly four numbers")
-    weights = data.get("weights", data)
-    if not isinstance(weights, dict) or not weights:
-        raise ValueError("weights file must contain a weights mapping")
-    return tuple(float(r) for r in rates), dict(weights)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError as exc:
+        raise ValueError("cannot read weights file")
+    except Exception:
+        raise ValueError("bad weights file")
+    if not isinstance(data, dict):
+        raise ValueError("weights file must be a JSON object")
+    rates = RATES
+    if "rates" in data:
+        raw = data["rates"]
+        if not isinstance(raw, (list, tuple)) or len(raw) != 4 or not all(is_number(v) and v >= 0 for v in raw):
+            raise ValueError("rates must be exactly four non-negative numbers")
+        rates = tuple(float(v) for v in raw)
+    weights = WEIGHTS
+    if "weights" in data:
+        raw = data["weights"]
+        if not isinstance(raw, dict) or not raw:
+            raise ValueError("weights must be a mapping of name to non-negative number")
+        checked = {}
+        for key, value in raw.items():
+            if not isinstance(key, str) or not key or not is_number(value) or value < 0:
+                raise ValueError("weights must be a mapping of name to non-negative number")
+            checked[key.lower()] = float(value)
+        weights = checked
+    if "rates" not in data and "weights" not in data:
+        raise ValueError("weights file must contain rates and/or weights")
+    return rates, weights
+
+
+def valid_usage(usage):
+    if not isinstance(usage, dict):
+        return False
+    for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"):
+        if key in usage and (not isinstance(usage[key], int) or isinstance(usage[key], bool) or usage[key] < 0):
+            return False
+    return True
 
 
 def units_for(usage, model, rates=RATES, weights=WEIGHTS):
     w = weight(model, weights)
-    if w is None:
+    if w is None or not valid_usage(usage):
         return None
-    u = usage or {}
-    return w * (rates[0] * (u.get("input_tokens") or 0)
-                + rates[1] * (u.get("cache_creation_input_tokens") or 0)
-                + rates[2] * (u.get("cache_read_input_tokens") or 0)
-                + rates[3] * (u.get("output_tokens") or 0))
+    total = 0.0
+    for key, rate in zip(("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"), rates):
+        total += rate * usage.get(key, 0)
+    return w * total
+
+
+def user_text(message):
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return " ".join(parts)
+    return ""
 
 
 def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weights=WEIGHTS):
+    families = set(family(j, pin_names) for j in known)
     files = []
-    for f in glob.glob(os.path.join(transcripts_dir, "**", "*.jsonl"), recursive=True):
-        try:
-            if datetime.fromtimestamp(os.stat(f).st_mtime, timezone.utc) >= since:
-                files.append(f)
-        except OSError:
-            pass
+    for current, dirs, names in os.walk(transcripts_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current, d))]
+        for name in sorted(names):
+            if name.endswith(".jsonl"):
+                path = os.path.join(current, name)
+                if not os.path.islink(path):
+                    files.append(path)
     files.sort(key=lambda f: ("subagents" in f.replace(os.sep, "/").split("/"), f))
-    seen = set()
     rec = defaultdict(lambda: {"direct": 0.0, "carried": 0.0, "calls": 0,
                                 "first": None, "last": None, "sub": 0.0})
-    tot = {"all": 0.0, "direct": 0.0, "carried": 0.0}
+    tot = {"all": 0.0, "direct": 0.0, "carried": 0.0, "sub": 0.0}
+    skipped = 0
+    unknown = set()
+    read_count = 0
     for f in files:
         sub = "subagents" in f.replace(os.sep, "/").split("/")
         calls, order = {}, []
-        sub_ids = None
+        sub_ids = []
+        first_turn_seen = False
         try:
             fh = open(f, encoding="utf-8", errors="replace")
         except OSError:
             continue
+        read_count += 1
         with fh:
             for line in fh:
                 try:
                     o = json.loads(line)
                 except Exception:
+                    skipped += 1
                     continue
                 if not isinstance(o, dict):
+                    skipped += 1
                     continue
                 if o.get("type") == "user":
+                    message = o.get("message")
+                    if not isinstance(message, dict) or not isinstance(message.get("content"), (str, list)):
+                        skipped += 1
+                        continue
                     if is_turn_start(o):
-                        c = o["message"]["content"]
-                        txt = c if isinstance(c, str) else " ".join(
-                            b.get("text", "") for b in c if isinstance(b, dict))
-                        if sub and sub_ids is None:
-                            sub_ids = ids_in(txt, known, pin_names)
-                        order.append(("turn", ids_in(txt, known, pin_names)))
+                        txt = user_text(message)
+                        if sub and not first_turn_seen:
+                            sub_ids = ids_in(txt, families, pin_names)
+                            first_turn_seen = True
+                        order.append(("turn", None))
                     continue
                 if o.get("type") != "assistant":
                     continue
-                try:
-                    m = o["message"]
-                    mid, u = m.get("id"), m.get("usage") or {}
-                    t = parse_ts(o["timestamp"])
-                except Exception:
+                message = o.get("message")
+                if not isinstance(message, dict):
+                    skipped += 1
                     continue
-                if not mid or not t:
+                mid = message.get("id")
+                timestamp = message.get("timestamp") if "timestamp" in o else o.get("timestamp")
+                t = parse_ts(o.get("timestamp"))
+                model = message.get("model")
+                usage = message.get("usage")
+                content = message.get("content")
+                if not isinstance(mid, str) or not mid or t is None or not isinstance(model, str) or not valid_usage(usage) or not isinstance(content, list):
+                    skipped += 1
+                    continue
+                if any(not isinstance(b, dict) for b in content):
+                    skipped += 1
                     continue
                 if mid not in calls:
-                    calls[mid] = {"t": t, "ids": [], "model": m.get("model"),
-                                   "u": u, "out": -1}
+                    calls[mid] = {"t": t, "ids": [], "model": model, "u": usage, "out": -1}
                     order.append(("call", mid))
                 c = calls[mid]
-                for b in m.get("content") or []:
-                    if isinstance(b, dict) and b.get("type") == "tool_use":
-                        for j in ids_in(json.dumps(b.get("input")), known, pin_names):
+                for b in content:
+                    if b.get("type") == "tool_use":
+                        for j in ids_in(json.dumps(b.get("input")), families, pin_names):
                             if j not in c["ids"]:
                                 c["ids"].append(j)
-                out = u.get("output_tokens", 0) or 0
-                if out >= c["out"]:
-                    c["out"], c["u"], c["model"] = out, u, m.get("model")
+                out_tokens = usage.get("output_tokens", 0)
+                if out_tokens >= c["out"]:
+                    c["out"], c["u"], c["model"] = out_tokens, usage, model
         carry = []
         for kind, x in order:
             if kind == "turn":
-                carry = list(x)
+                carry = []
                 continue
             c = calls[x]
-            if x in seen:
-                if c["ids"]:
-                    carry = list(c["ids"])
+            if not c["u"] or not (since <= c["t"] < until):
                 continue
-            seen.add(x)
             units = units_for(c["u"], c["model"], rates, weights)
-            if units is None or not (since <= c["t"] < until) or not c["u"]:
-                if c["ids"]:
-                    carry = list(c["ids"])
+            if units is None:
                 continue
-            tot["all"] += units
-            if sub and sub_ids:
-                ids, how = sub_ids, "direct"
-            elif c["ids"]:
+            if is_unknown_claude(c["model"], weights):
+                unknown.add(c["model"])
+            if c["ids"]:
                 ids, how = c["ids"], "direct"
-                carry = list(c["ids"])
+            elif sub and sub_ids:
+                ids, how = sub_ids, "sub"
             elif carry:
                 ids, how = carry, "carried"
             else:
                 continue
+            tot["all"] += units
             tot[how] += units
             for j in ids:
                 r = rec[j]
                 r[how] += units / len(ids)
-                if sub:
-                    r["sub"] += units / len(ids)
                 r["calls"] += 1
                 r["first"] = min(r["first"] or c["t"], c["t"])
                 r["last"] = max(r["last"] or c["t"], c["t"])
-    return rec, tot, len(files)
+            if how == "direct":
+                carry = list(ids)
+    return rec, tot, read_count, skipped, unknown
 
 
-def api_costs(since, api_ledger):
+def api_costs(since, until, api_ledger, families=(), pin_names=()):
     out = defaultdict(float)
     if not api_ledger:
         return out
-    try:
-        with open(api_ledger, encoding="utf-8", errors="replace") as fh:
-            for row in csv.reader(fh):
-                if len(row) < 3:
+    with open(api_ledger, encoding="utf-8", errors="replace", newline="") as fh:
+        for row in csv.reader(fh):
+            if not row:
+                continue
+            ts = parse_ts(row[0])
+            if ts is None or not (since <= ts < until):
+                continue
+            cost = None
+            for value in reversed(row):
+                try:
+                    cost = float(value)
+                except Exception:
                     continue
-                txt = " ".join(row)
-                ts = parse_ts(row[0]) if row else None
-                if ts and ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-                if ts and ts < since:
-                    continue
+                if math.isfinite(cost):
+                    break
                 cost = None
-                for v in reversed(row):
-                    try:
-                        cost = float(v)
-                        break
-                    except ValueError:
-                        pass
-                if cost is None:
-                    continue
-                out[txt] += cost
-    except OSError:
-        pass
+            if cost is None:
+                continue
+            ids = ids_in(" ".join(row), families, pin_names)
+            if not ids:
+                continue
+            for j in ids:
+                out[j] += cost / len(ids)
     return out
 
 
-def commit_lines(since, fams, repo):
+def commit_lines(since, until, fams, repo, branch="master"):
     res = defaultdict(lambda: [0, 0])
     if not repo:
         return res
     try:
-        log = subprocess.run(["git", "-C", repo, "log", "master",
-                             "--since=" + since.strftime("%Y-%m-%d"),
-                             "--format=@%s", "--numstat"],
-                            capture_output=True, text=True, errors="replace",
-                            timeout=600).stdout
-    except Exception:
-        return res
+        result = subprocess.run(
+            ["git", "-C", repo, "log", branch,
+             "--since=" + since.isoformat(), "--until=" + until.isoformat(),
+             "--format=@%s", "--numstat"],
+            capture_output=True, text=True, errors="replace", timeout=600)
+    except Exception as exc:
+        raise ValueError("git log failed: " + str(exc))
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip().splitlines()
+        raise ValueError("git log failed: " + (detail[0] if detail else "exit " + str(result.returncode)))
     cur = []
-    for line in log.splitlines():
+    for line in result.stdout.splitlines():
         if line.startswith("@"):
             subj = line[1:]
-            cur = [f for f in fams if re.search(
-                r"(?<![A-Za-z0-9])" + re.escape(f) + r"(?![A-Za-z0-9])", subj)]
-            if not cur:
-                short = {f: re.sub(r"-\d{4}$", "", f) for f in fams}
-                cur = [f for f, s in short.items() if len(s) > 6 and re.search(
-                    r"(?<![A-Za-z0-9-])" + re.escape(s) + r"(?![A-Za-z0-9])", subj)]
+            cur = []
+            for f in fams:
+                if re.search(r"(?<![A-Za-z0-9._-])" + re.escape(f) + r"(?![A-Za-z0-9._-])", subj):
+                    cur.append(f)
             for f in cur:
                 res[f][0] += 1
             continue
-        p = line.split("\t")
+        p = line.split(chr(9))
         if len(p) == 3 and p[0].isdigit() and cur:
-            for f in cur:
-                res[f][1] += int(p[0]) // len(cur)
+            total = int(p[0])
+            base = total // len(cur)
+            remainder = total % len(cur)
+            for index, f in enumerate(cur):
+                res[f][1] += base + (1 if index < remainder else 0)
     return res
 
 
-def local_runs(since, until, queue_dir, pin_names=()):
+def local_runs(since, until, queue_dir, pin_names=(), known_families=None):
     fam, day = {}, {}
-    for f in glob.glob(os.path.join(queue_dir, "fq-run-*.log")):
-        try:
-            fh = open(f, encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        with fh:
-            for line in fh:
+    seen_lines = set()
+    if known_families is None:
+        known_families = set()
+    for current, dirs, names in os.walk(queue_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current, d))]
+        for name in sorted(names):
+            if not name.startswith("fq-run-") or not name.endswith(".log"):
+                continue
+            path = os.path.join(current, name)
+            if os.path.islink(path):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                continue
+            for raw in lines:
+                line = raw.strip()
+                if line in seen_lines:
+                    continue
+                seen_lines.add(line)
                 m = END_LINE.match(line)
                 if not m:
                     continue
-                mo, d, hh, mi, jid, turns, den = m.groups()
+                date_text, hh, mi, jid, turns, den = m.groups()
+                if len(date_text.split("-")) == 3:
+                    year, month, daynum = (int(v) for v in date_text.split("-"))
+                else:
+                    year_match = YEAR_IN_NAME.search(name)
+                    if not year_match:
+                        continue
+                    year = int(year_match.group(1))
+                    month, daynum = (int(v) for v in date_text.split("-"))
                 try:
-                    t = datetime(since.year if int(mo) >= since.month else since.year + 1,
-                                 int(mo), int(d), int(hh), int(mi), tzinfo=since.tzinfo)
+                    t = datetime(year, month, daynum, int(hh), int(mi), tzinfo=since.tzinfo)
                 except ValueError:
                     continue
-                if t < since or t > until:
+                if not (since <= t < until):
                     continue
-                r = fam.setdefault(family(jid, pin_names), [0, 0, 0])
+                if not ID_PATTERN.match(jid):
+                    print("warning: skipping invalid job id: " + jid, file=sys.stderr)
+                    continue
+                fam_id = family(jid, pin_names)
+                if fam_id not in known_families:
+                    continue
+                r = fam.setdefault(fam_id, [0, 0, 0])
                 r[0] += 1
                 r[1] += int(turns or 0)
                 r[2] += int(den)
-                dd = day.setdefault(f"{mo}-{d}", [0, 0])
+                key = f"{month:02d}-{daynum:02d}"
+                dd = day.setdefault(key, [0, 0])
                 dd[0] += 1
                 dd[1] += int(den)
     return fam, day
@@ -327,10 +481,21 @@ def local_runs(since, until, queue_dir, pin_names=()):
 def parse_window(value):
     dt = parse_ts(value)
     if dt is None:
-        raise ValueError("bad timestamp: " + value)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        raise ValueError("bad timestamp: " + str(value))
     return dt
+
+
+def cell(value):
+    if isinstance(value, str) and value and value[0] in "=+-@":
+        return "'" + value
+    return value
+
+
+def md_cell(value):
+    text = str(value).replace("|", chr(92) + "|")
+    if text and text[0] in "=+-@":
+        return "'" + text
+    return text
 
 
 def main(argv=None):
@@ -344,73 +509,117 @@ def main(argv=None):
     ap.add_argument("--api-ledger")
     ap.add_argument("--weights")
     ap.add_argument("--pin-names", default="")
+    ap.add_argument("--branch", default="master")
     a = ap.parse_args(argv)
     transcripts = a.transcripts or os.environ.get("AF_TRANSCRIPTS")
-    if not transcripts:
-        ap.error("--transcripts is required (or set AF_TRANSCRIPTS)")
-    if not os.path.isdir(transcripts):
-        ap.error("--transcripts is not a directory: " + transcripts)
+    if not transcripts or not os.path.isdir(transcripts):
+        fail("--transcripts is required (or set AF_TRANSCRIPTS) and must be a directory")
     queue_dir = a.queue or os.environ.get("AF_QUEUE")
-    if not queue_dir:
-        ap.error("--queue is required (or set AF_QUEUE)")
-    if not os.path.isdir(queue_dir):
-        ap.error("--queue is not a directory: " + queue_dir)
+    if not queue_dir or not os.path.isdir(queue_dir):
+        fail("--queue is required (or set AF_QUEUE) and must be a directory")
     repo = a.repo or os.environ.get("AF_REPO") or None
+    if repo:
+        if not os.path.isdir(repo):
+            fail("--repo is not a directory: " + repo)
+        try:
+            check = subprocess.run(["git", "-C", repo, "rev-parse", "--git-dir"],
+                                  capture_output=True, text=True, errors="replace", timeout=60)
+        except Exception:
+            fail("--repo is not a git repo: " + repo)
+        if check.returncode != 0:
+            fail("--repo is not a git repo: " + repo)
     api_ledger = a.api_ledger or os.environ.get("AF_API_LEDGER") or None
+    if api_ledger and not os.path.isfile(api_ledger):
+        fail("--api-ledger is not a file: " + api_ledger)
     try:
         since = parse_window(a.since)
     except ValueError as exc:
-        ap.error(str(exc))
-    until = parse_window(a.until) if a.until else datetime.now(timezone.utc)
+        fail(str(exc))
+    if a.until:
+        try:
+            until = parse_window(a.until)
+        except ValueError as exc:
+            fail(str(exc))
+        if until <= since:
+            fail("--until must be after --since")
+    else:
+        until = datetime.now(timezone.utc)
     rates, weights = RATES, WEIGHTS
     if a.weights:
         try:
             rates, weights = load_weights(a.weights)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            ap.error("--weights: " + str(exc))
+        except ValueError as exc:
+            fail("--weights: " + str(exc))
     pin_names = tuple(p.strip() for p in a.pin_names.split(",") if p.strip())
     out = a.out or os.path.join(".", "job-cost-" + a.since)
-    os.makedirs(out, exist_ok=True)
+    if os.path.islink(out):
+        fail("--out is a symlink: " + out)
+    if os.path.exists(out) and not os.path.isdir(out):
+        fail("--out is not a directory: " + out)
+    try:
+        os.makedirs(out, exist_ok=True)
+    except OSError:
+        fail("--out cannot be created: " + out)
+    if os.path.islink(os.path.join(out, "job-cost.csv")) or os.path.islink(os.path.join(out, "job-cost.md")):
+        fail("--out contains a symlinked output file")
     known = known_jobs(queue_dir)
-    rec, tot, nf = scan(since, until, known, transcripts, pin_names, rates, weights)
-    lines = commit_lines(since, list(rec.keys()), repo)
+    families = set(family(j, pin_names) for j in known)
+    rec, tot, nf, skipped, unknown = scan(since, until, known, transcripts, pin_names, rates, weights)
+    api = api_costs(since, until, api_ledger, families, pin_names) if api_ledger else {}
+    commit_fams = sorted(set(families) | set(rec))
+    try:
+        lines = commit_lines(since, until, commit_fams, repo, a.branch)
+    except ValueError as exc:
+        fail(str(exc))
     state = {}
-    for j, s in known.items():
-        state.setdefault(family(j, pin_names), set()).add(s)
-    lr, lday = local_runs(since, until, queue_dir, pin_names)
+    for j, states in known.items():
+        state.setdefault(family(j, pin_names), set()).update(states)
+    lr, lday = local_runs(since, until, queue_dir, pin_names, families)
     rows = []
-    for j, r in sorted(rec.items(), key=lambda kv: -(kv[1]["direct"] + kv[1]["carried"])):
+    for j, r in sorted(rec.items(), key=lambda kv: -(kv[1]["direct"] + kv[1]["carried"] + kv[1]["sub"])):
         c, added = lines.get(j, [0, 0])
         rows.append([j, "/".join(sorted(state.get(j, []))), round(r["direct"]),
                      round(r["carried"]), round(r["sub"]), r["calls"],
-                     r["first"].strftime("%m-%d %H:%M") if r["first"] else "",
-                     r["last"].strftime("%m-%d %H:%M") if r["last"] else "", c, added]
-                    + lr.get(j, [0, 0, 0]))
+                     r["first"].astimezone(timezone.utc).strftime("%m-%d %H:%M") if r["first"] else "",
+                     r["last"].astimezone(timezone.utc).strftime("%m-%d %H:%M") if r["last"] else "", c, added]
+                    + lr.get(j, [0, 0, 0]) + [round(api.get(j, 0.0), 2)])
     for j in sorted(set(lr) - set(rec)):
-        rows.append([j, "/".join(sorted(state.get(j, []))), 0, 0, 0, 0, "", "", 0, 0] + lr[j])
+        rows.append([j, "/".join(sorted(state.get(j, []))), 0, 0, 0, 0, "", "", 0, 0] + lr[j] + [round(api.get(j, 0.0), 2)])
+    for j in sorted(set(api) - set(rec) - set(lr)):
+        rows.append([j, "/".join(sorted(state.get(j, []))), 0, 0, 0, 0, "", "", 0, 0, 0, 0, 0, round(api[j], 2)])
+    seen_rows = set(r[0] for r in rows)
+    for j in sorted(set(lines) - seen_rows):
+        if lines[j][0] or lines[j][1]:
+            rows.append([j, "/".join(sorted(state.get(j, []))), 0, 0, 0, 0, "", "", lines[j][0], lines[j][1], 0, 0, 0, round(api.get(j, 0.0), 2)])
     with open(os.path.join(out, "job-cost.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["job", "queue_state", "direct_units", "carried_units",
                     "of_which_subagent", "calls", "first_utc", "last_utc",
                     "master_commits", "master_lines_added", "local_runs",
-                    "local_turns", "denied_calls"])
-        w.writerows(rows)
+                    "local_turns", "denied_calls", "api_usd"])
+        for row in rows:
+            w.writerow([cell(v) for v in row])
+    direct_total = sum(r[2] for r in rows)
+    carried_total = sum(r[3] for r in rows)
+    sub_total = sum(r[4] for r in rows)
+    all_total = direct_total + carried_total + sub_total
+    direct_pct = 100 * direct_total / all_total if all_total else 0
+    carried_pct = 100 * carried_total / all_total if all_total else 0
     with open(os.path.join(out, "job-cost.md"), "w", encoding="utf-8") as fh:
-        fh.write(f"# Per-job Claude cost, local-queue jobs, {a.since} to {a.until or 'now'}\n\n")
-        fh.write(f"Transcript files read: {nf}. Claude units in window: {tot['all']/1e6:.1f}M; "
-                 f"tied to a local job directly: {tot['direct']/1e6:.1f}M "
-                 f"({100*tot['direct']/max(tot['all'],1):.0f}%), by carry within a turn: "
-                 f"{tot['carried']/1e6:.1f}M ({100*tot['carried']/max(tot['all'],1):.0f}%).\n\n")
-        fh.write("| job | state | direct M | carried M | calls | master commits | lines added | local runs | denied calls |\n"
-                 "|---|---|---|---|---|---|---|---|---|\n")
+        fh.write("# Per-job Claude cost, local-queue jobs, " + a.since + " to " + (a.until or "now") + chr(10) + chr(10))
+        fh.write("Transcript files read: " + str(nf) + ". Claude units in window: " + format(all_total / 1e6, ".1f") + "M; tied to a local job directly: " + format(direct_total / 1e6, ".1f") + "M (" + format(direct_pct, ".0f") + "%), by carry within a turn: " + format(carried_total / 1e6, ".1f") + "M (" + format(carried_pct, ".0f") + "%)." + chr(10) + chr(10))
+        fh.write("| job | state | direct M | carried M | calls | master commits | lines added | local runs | denied calls | api_usd |" + chr(10))
+        fh.write("|---|---|---|---|---|---|---|---|---|---|" + chr(10))
         for r in rows[:80]:
-            fh.write(f"| {r[0]} | {r[1]} | {r[2]/1e6:.2f} | {r[3]/1e6:.2f} | {r[5]} | {r[8]} | {r[9]} | {r[10]} | {r[12]} |\n")
-        fh.write("\n## Denied tool calls per local run, by day\n\n| day | runs | denied | per run |\n|---|---|---|---|\n")
+            fh.write("| " + md_cell(r[0]) + " | " + md_cell(r[1]) + " | " + format(r[2] / 1e6, ".2f") + " | " + format(r[3] / 1e6, ".2f") + " | " + str(r[5]) + " | " + str(r[8]) + " | " + str(r[9]) + " | " + str(r[10]) + " | " + str(r[12]) + " | " + format(r[13], ".2f") + " |" + chr(10))
+        fh.write(chr(10) + "## Denied tool calls per local run, by day" + chr(10) + chr(10) + "| day | runs | denied | per run |" + chr(10) + "|---|---|---|---|" + chr(10))
         for k in sorted(lday):
             n, dn = lday[k]
-            fh.write(f"| {k} | {n} | {dn} | {dn/max(n,1):.2f} |\n")
-    print(f"files {nf}; all {tot['all']/1e6:.1f}M direct {tot['direct']/1e6:.1f}M "
-          f"carried {tot['carried']/1e6:.1f}M; jobs {len(rows)}; out {out}")
+            fh.write("| " + md_cell(k) + " | " + str(n) + " | " + str(dn) + " | " + format(dn / n if n else 0, ".2f") + " |" + chr(10))
+    print("skipped " + str(skipped) + " malformed transcript line(s)", file=sys.stderr)
+    for model in sorted(unknown):
+        print("warning: unknown claude model " + model + " (weight 1.0)", file=sys.stderr)
+    print("files " + str(nf) + "; all " + format(all_total / 1e6, ".1f") + "M direct " + format(direct_total / 1e6, ".1f") + "M carried " + format(carried_total / 1e6, ".1f") + "M; jobs " + str(len(rows)) + "; out " + out)
 
 
 if __name__ == "__main__":
