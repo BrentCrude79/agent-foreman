@@ -342,6 +342,8 @@ def graded_on_host(wt, job, pkg, files, run_re, cover_path):
             info["host"] = "remote"
             info["grade_seconds"] = int(time.time() - start)
             return reasons, info
+        except remote_grade.Held:
+            raise  # the shared job.lock is held: retry later, never a local fallback
         except Exception as e:  # anything on the remote path is never a test result: grade locally instead
             why = "remote: " + (str(e) or type(e).__name__)[:160]
             start = time.time()
@@ -381,7 +383,18 @@ def grade_job(out_dir, job, pkg, files, run_re, cover_path, wt):
         if fmt.strip():
             reasons.append("gofmt")
     if not reasons:  # the model's file passed every check above locally; only now does anything run it
-        more, extra = graded_on_host(wt, job, pkg, files, run_re, cover_path)
+        try:
+            more, extra = graded_on_host(wt, job, pkg, files, run_re, cover_path)
+        except Exception as e:
+            import remote_grade as _rg
+            if isinstance(e, _rg.Held):
+                # The shared job.lock is held: not graded, not a failure; retry later.
+                info["verdict"] = "HELD"
+                info["reasons"] = ["held: remote host busy"]
+                json.dump(info, open(os.path.join(out_dir, job + ".grade.json"), "w", encoding="utf-8"), indent=1)
+                print("GRADE %s HELD remote host busy" % job)
+                return
+            raise
         reasons += more
         info.update(extra)
     info["verdict"] = "ACCEPT" if not reasons else "HOLD"

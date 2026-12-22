@@ -108,16 +108,22 @@ def unit(fg):
     check(len(remote_grade.BOOT_CMD) < 1500, "launcher too long: %d" % len(remote_grade.BOOT_CMD))
     boot = decode(remote_grade.BOOT_CMD.rsplit(" ", 1)[1])
     check(boot == remote_grade.BOOT and "Create($p[0])" in boot and "-Nonce $p[3]" in boot
-          and boot.endswith("exit $LASTEXITCODE"), "launcher")
+          and "-LockWait $p[6]" in boot and boot.endswith("exit $LASTEXITCODE"), "launcher")
     parts = remote_grade.payload("go", "lab1", N, ["test", "./internal/x/", "-run", "^TestF(a|b)$"],
                               {"path": "internal/x/x.go", "off": 7, "old": "<", "new": "<="}).split("\0")
-    check(len(parts) == 6 and parts[1:4] == ["go", "lab1", N], "payload parts")
+    check(len(parts) == 7 and parts[1:4] == ["go", "lab1", N] and parts[6] == "0", "payload parts: %r" % parts)
+    check(remote_grade.payload("go", "lab1", N, ["vet"], lock_wait="120").split("\0")[6] == "120", "payload lock wait")
+    os.environ["DRAFTS_REMOTE_LOCK_WAIT"] = "42"
+    try:
+        check(remote_grade.payload("go", "lab1", N, ["vet"]).split("\0")[6] == "42", "payload lock wait from the env")
+    finally:
+        os.environ.pop("DRAFTS_REMOTE_LOCK_WAIT", None)
     check(parts[0].startswith("param(") and "\n#" not in parts[0],
           "comment lines left in the runner")
     check(all(ord(c) < 128 for c in parts[0]), "the runner must be ASCII (stdin is read in the OEM code page)")
     check(json.loads(base64.b64decode(parts[4])) == ["test", "./internal/x/", "-run", "^TestF(a|b)$"], "args")
     check(json.loads(base64.b64decode(parts[5]))["off"] == 7, "flip")
-    check(remote_grade.payload("clean", "lab1", N).split("\0")[4:] == ["", ""], "no args, no flip")
+    check(remote_grade.payload("clean", "lab1", N).split("\0")[4:] == ["", "", "0"], "no args, no flip")
     for mode, label, nonce in (("go", "bad label'; x", N), ("rm", "lab1", N), ("go", "", N), ("go", "lab1", "x'; y"),
                                ("go", "lab1", "")):
         try:
@@ -257,6 +263,17 @@ def unit(fg):
         remote_grade.Remote, fg.run_checks = TarBoom, fake_checks
         reasons, info = fg.graded_on_host("wt", "faq1", "p", [], "re", "c")
         check(calls == ["local"] and info["host"] == "local (remote: bad tar)", "generic fallback: %r" % info)
+        # A held job.lock propagates as Held (retry later), never a local fallback.
+        class HeldBoom:
+            def __init__(self, wt, job):
+                raise remote_grade.Held("job-lock: held by lane=gotest")
+        calls.clear()
+        remote_grade.Remote, fg.run_checks = HeldBoom, fake_checks
+        try:
+            fg.graded_on_host("wt", "faq1", "p", [], "re", "c")
+            check(False, "graded_on_host held: no Held raised")
+        except remote_grade.Held:
+            check(calls == [], "graded_on_host held: fell back to local: %r" % calls)
     finally:
         remote_grade.Remote, fg.run_checks = orig_remote, orig_run
         if orig_env is not None:
@@ -347,7 +364,7 @@ def unit_fixtest():
             check(run([(0, ""), (0, ""), (1, "FAIL\tx")]) == 12 and wrote() == ["vet", "named", "pkgtest"], "fixtest pkg")
             # Exit 4 is the shared job.lock held: a Held result, closed, never a test failure.
             try:
-                remote_grade.Remote._ok(4, "job-lock: held by lane=gotest")
+                real._ok(4, "job-lock: held by lane=gotest")
                 check(False, "_ok(4) did not raise Held")
             except remote_grade.Held:
                 check(True, "")
@@ -381,12 +398,16 @@ def unit_fixtest():
                 crash = remote_grade.main(["fixtest", "W", "j1", "internal/x", "^TestF$", rd])
                 FakeRemote.answers = [(0, ""), (1, "--- FAIL")]
                 named = remote_grade.main(["fixtest", "W", "j1", "internal/x", "^TestF$", rd])
+                # A held job.lock is retry later: main returns 4 (never a test failure), not 3.
+                FakeRemote.answers = [remote_grade.Held("job-lock: held by lane=gotest")]
+                held = remote_grade.main(["fixtest", "W", "j1", "internal/x", "^TestF$", rd])
             finally:
                 sys.stdout = real_stdout
             lines = out.getvalue().splitlines()
-            check((usage, down, crash, named) == (2, 3, 3, 11), "main codes: %r" % ((usage, down, crash, named),))
+            check((usage, down, crash, named, held) == (2, 3, 3, 11, 4), "main codes: %r" % ((usage, down, crash, named, held),))
             check(lines[1] == "HOSTDOWN HostDown: scp exit 1 more" and lines[2] == "HOSTDOWN ValueError: odd" and
-                  lines[3] == "remote fixtest j1: the named test does not pass over 3 runs", "main output: %r" % lines)
+                  lines[3] == "remote fixtest j1: the named test does not pass over 3 runs" and
+                  lines[4] == "held: remote host busy: job-lock: held by lane=gotest", "main output: %r" % lines)
     finally:
         remote_grade.Remote = real
     lib = open(os.path.join(HERE, "drafts-lib.sh.new" if os.path.exists(os.path.join(HERE, "drafts-lib.sh.new"))
@@ -394,8 +415,31 @@ def unit_fixtest():
     body = lib[lib.index("fq_grade_fixtest() {"):]
     check(body.index('drafts_gate.py" check') < body.index('remote_grade.py" fixtest') and
           body.index("gofmt -l") < body.index('remote_grade.py" fixtest'), "fixtest: static checks must come before the remote host")
+    check('verdict": *"HELD"' in lib and "then echo HELD" in lib, "fq_verdict must tell HELD from HOLD")
+    queue = open(os.path.join(HERE, "drafts-queue.sh"), encoding="utf-8").read()
+    check('( fq_grade_wait "$kind"' in queue and 'if [ "$v" = HELD ]; then' in queue, "drafts-queue.sh held path")
+    # The ssh time limit of a go call grows by the lock wait; the other modes take no lock.
+    real_run, real_conf, real_host = remote_grade.subprocess.run, remote_grade._conf, remote_grade.HOST
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(kw["timeout"])
+        raise remote_grade.subprocess.TimeoutExpired(cmd, kw["timeout"])
+    try:
+        remote_grade.subprocess.run, remote_grade.HOST = fake_run, "testhost"
+        for raw in ("600", "0", "", "abc", "-5", "14401", "14400"):
+            remote_grade._conf = lambda name, raw=raw: raw
+            remote_grade.ps("go", "t", ["vet"], timeout=100)
+        remote_grade._conf = lambda name: "600"
+        remote_grade.ps("prep", "t", timeout=100)
+    finally:
+        remote_grade.subprocess.run, remote_grade._conf, remote_grade.HOST = real_run, real_conf, real_host
+    check(seen == [700, 100, 100, 100, 100, 100, 14500, 100], "ssh limit with the lock wait: %r" % seen)
     for code, _, why in remote_grade.FIX_STEPS:
         check('%d) host=remote; reasons+=("%s")' % (code, why) in body, "drafts-lib.sh reason for %d" % code)
+    # Exit 4 (held job.lock): the job stays queued, never a local run, never a failure.
+    check("4) host=held" in body and '"$host" = held' in body and '"verdict": "HELD"' in body and
+          "return 4" in body, "drafts-lib.sh held: %r" % body[body.index("4) host=held") - 200:body.index("4) host=held") + 200])
 
 
 def live_fixtest():
