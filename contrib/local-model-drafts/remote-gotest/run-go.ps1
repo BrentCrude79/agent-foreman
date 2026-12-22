@@ -86,10 +86,12 @@ function Test-LockStale {
   if ($hp -le 0) { return $false }
   $since = Parse-Start $Owner
   if ($null -eq $since) { return $false }
+  $reused = $null
   $hproc = Get-Process -Id $hp -ErrorAction SilentlyContinue
   if ($hproc) {
     # A live process with the holder's PID is another program only when it started after the lock.
-    try { if ($hproc.StartTime.ToUniversalTime() -le $since.AddSeconds(5)) { return $false } } catch { return $false }
+    try { $reused = $hproc.StartTime.ToUniversalTime() } catch { return $false }
+    if ($reused -le $since.AddSeconds(5)) { return $false }
   }
   # Windows forgets the parent of an orphan's parent, so a test binary left behind by a dead go command is found by
   # where its program file is, not by its ancestry.
@@ -101,7 +103,10 @@ function Test-LockStale {
   if (-not $procs.Count) { return $false }
   foreach ($p in $procs) {
     if ($p.ProcessId -eq $PID) { continue }
-    $theirs = ($p.ParentProcessId -eq $hp) -or
+    # A child as young as the program that reused the PID is that program's own, not the dead holder's.
+    $child = ($p.ParentProcessId -eq $hp) -and
+      -not ($reused -and $p.CreationDate -and $p.CreationDate.ToUniversalTime() -ge $reused)
+    $theirs = $child -or
       ($p.ExecutablePath -and $p.ExecutablePath.StartsWith($under, [StringComparison]::OrdinalIgnoreCase))
     if (-not $theirs) { continue }
     if ($null -eq $p.CreationDate -or $p.CreationDate.ToUniversalTime() -ge $since.AddSeconds(-5)) { return $false }
@@ -135,6 +140,7 @@ function Remove-StaleLock {
 function Test-RootWritable {
   # $true when a folder can be made and removed in $Root, so only the lock's own name is busy.
   param([string]$Root)
+  if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return $false }  # New-Item would make it
   $probe = Join-Path $Root ('lock-probe-' + [guid]::NewGuid().ToString('N'))
   try { New-Item -ItemType Directory -Path $probe -ErrorAction Stop | Out-Null } catch { return $false }
   try { [IO.Directory]::Delete($probe, $false) } catch {}
