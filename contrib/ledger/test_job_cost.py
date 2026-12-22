@@ -325,7 +325,7 @@ class JobCostTest(unittest.TestCase):
         self.assertEqual(row["direct_units"], "60")
         self.assertEqual(row["calls"], "1")
 
-    def test_cross_file_same_id_counts_twice(self):
+    def test_cross_file_same_id_counts_once(self):
         self.add_job("dr-x-1221")
         self.write_transcript("a.jsonl", [
             user_line("start"),
@@ -338,8 +338,8 @@ class JobCostTest(unittest.TestCase):
         result = self.run_cli([])
         self.assertEqual(result.returncode, 0, result.stderr)
         row = self.rows()["dr-x-1221"]
-        self.assertEqual(row["direct_units"], "120")
-        self.assertEqual(row["calls"], "2")
+        self.assertEqual(row["direct_units"], "60")
+        self.assertEqual(row["calls"], "1")
 
     def test_duplicate_within_file_counts_once(self):
         self.add_job("dr-x-1221")
@@ -569,8 +569,207 @@ class JobCostTest(unittest.TestCase):
         result = self.run_cli([])
         self.assertEqual(result.returncode, 0, result.stderr)
         row = self.rows()["dr-x-1221"]
-        self.assertEqual(row["first_utc"], "12-14 12:00")
+        self.assertEqual(row["first_utc"], "2026-12-14 12:00")
         self.assertEqual(row["calls"], "2")
+
+    END = "{} 12:00 end {} rc=0 Outcome: ok (turns: 2, wall: 10s, changes: 1, denied tool calls: 3)"
+
+    def ok(self, extra=()):
+        result = self.run_cli(list(extra))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        return result
+
+    def test_odd_model_name_is_counted_not_printed(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("a.jsonl", [
+            assistant_line("m1", "claude-\x1b[31mred", USAGE, ["dr-x-1221"]),
+            assistant_line("m2", "claude-newthing-9", USAGE, ["dr-x-1221"]),
+        ])
+        err = self.ok().stderr
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("red", err)
+        self.assertIn("1 unknown claude model(s) with an unusual name", err)
+        self.assertIn("claude-newthing-9", err)
+
+    def test_invalid_job_id_is_counted_not_printed(self):
+        with open(os.path.join(self.queue, "done", "a.job"), "w", encoding="utf-8") as fh:
+            fh.write("bad\x1b[31mid x\n")
+        self.write_log("fq-run-2026.log", [self.END.format("12-14", "bad\x1b[31mid")])
+        err = self.ok().stderr
+        self.assertNotIn("\x1b", err)
+        self.assertIn("1 job file(s) skipped: invalid job id", err)
+        self.assertIn("1 run log line(s) skipped: invalid job id", err)
+
+    def test_copied_call_still_sets_carry(self):
+        self.add_job("dr-x-1221")
+        first = assistant_line("m1", "claude-opus-4", USAGE, ["dr-x-1221"])
+        self.write_transcript("a.jsonl", [first])
+        self.write_transcript("b.jsonl", [first, assistant_line("m2", "claude-opus-4", USAGE, ["other"])])
+        self.ok()
+        row = self.rows()["dr-x-1221"]
+        self.assertEqual((row["direct_units"], row["carried_units"]), ("60", "60"))
+
+    def test_late_repeat_does_not_change_a_call_in_the_window(self):
+        self.add_job("dr-x-1221")
+        self.add_job("dr-y-1221")
+        self.write_transcript("a.jsonl", [
+            assistant_line("m1", "claude-opus-4", USAGE, ["dr-x-1221"]),
+            assistant_at("m1", "claude-opus-4", dict(USAGE, output_tokens=1000), ["dr-y-1221"], "2026-12-20T00:00:00Z"),
+        ])
+        self.ok()
+        self.assertEqual(self.rows()["dr-x-1221"]["direct_units"], "60")
+        self.assertNotIn("dr-y-1221", self.rows())
+
+    def test_carry_from_before_the_window(self):
+        self.add_job("dr-x-1221")
+        early = assistant_at("m1", "claude-opus-4", USAGE, ["dr-x-1221"], "2026-12-12T23:59:00Z")
+        late = assistant_line("m2", "claude-opus-4", USAGE, ["other"])
+        self.write_transcript("a.jsonl", [user_line("go"), early, late])
+        self.ok()
+        row = self.rows()["dr-x-1221"]
+        self.assertEqual((row["direct_units"], row["carried_units"]), ("0", "60"))
+        self.write_transcript("a.jsonl", [user_line("go"), early, user_line("next"), late])
+        self.ok()
+        self.assertNotIn("dr-x-1221", self.rows())
+
+    def test_parent_folder_named_subagents_is_not_a_subagent(self):
+        self.add_job("dr-x-1221")
+        self.transcripts = os.path.join(self.root, "subagents", "t")
+        self.write_transcript("a.jsonl", [user_line("dr-x-1221"),
+                                          assistant_line("m1", "claude-opus-4", USAGE, ["other"])])
+        self.ok()
+        self.assertNotIn("dr-x-1221", self.rows())
+
+    def test_job_without_claude_calls_keeps_its_commits_and_cost(self):
+        self.add_job("dr-x-1221")
+        self.add_job("dr-y-1221")
+        repo = self.make_git_repo("dr-x-1221 work", 3)
+        self.write_log("fq-run-2026.log", [self.END.format("12-14", "dr-x-1221")])
+        api = self.write_api("api.csv", [["2026-12-14T12:00:00Z", "dr-y-1221", "2"]])
+        self.ok(["--repo", repo, "--api-ledger", api])
+        rows = self.rows()
+        self.assertEqual((rows["dr-x-1221"]["master_commits"], rows["dr-x-1221"]["master_lines_added"]), ("1", "3"))
+        self.assertEqual(rows["dr-y-1221"]["api_usd"], "2.0")
+
+    def test_commit_at_until_is_left_out(self):
+        self.add_job("dr-x-1221")
+        repo = self.make_git_repo("dr-x-1221 work", 3)
+        self.ok(["--repo", repo, "--until", "2026-12-14T12:00:00Z"])
+        self.assertNotIn("dr-x-1221", self.rows())
+        self.ok(["--repo", repo, "--since", "2026-12-14T12:00:00Z"])
+        self.assertEqual(self.rows()["dr-x-1221"]["master_commits"], "1")
+
+    def test_run_log_past_new_year_and_leap_day(self):
+        self.add_job("dr-x-1221")
+        lines = [self.END.format(d, "dr-x-1221") for d in ("12-31", "01-01")]
+        self.write_log("fq-run-2026.log", lines)
+        self.ok(["--until", "2027-01-05"])
+        self.assertEqual(self.rows()["dr-x-1221"]["local_runs"], "2")
+        self.write_log("fq-run-2026.log", [])
+        self.write_log("fq-run-2028.log", [self.END.format("02-29", "dr-x-1221")])
+        self.ok(["--since", "2028-02-01", "--until", "2028-03-05"])
+        self.assertEqual(self.rows()["dr-x-1221"]["local_runs"], "1")
+
+    def test_same_end_line_in_two_years_counts_twice(self):
+        self.add_job("dr-x-1221")
+        for year in ("2025", "2026"):
+            self.write_log("fq-run-" + year + ".log", [self.END.format("12-14", "dr-x-1221")])
+        self.ok(["--since", "2025-12-13"])
+        self.assertEqual(self.rows()["dr-x-1221"]["local_runs"], "2")
+
+    def test_digits_that_are_not_a_year_are_ignored(self):
+        self.add_job("dr-x-1221")
+        self.write_log("fq-run-120199.log", [self.END.format("12-14", "dr-x-1221")])
+        self.ok()
+        self.assertEqual(self.rows()["dr-x-1221"]["local_runs"], "1")
+
+    def test_api_cost_comes_from_its_column(self):
+        self.add_job("dr-x-1221")
+        api = self.write_api("api.csv", [
+            ["timestamp", "name", "turns", "cost_usd", "cap_usd"],
+            ["2026-12-14T12:00:00Z", "dr-x-1221", "40", "1.5", "15"],
+            ["2026-12-14T12:00:00Z", "dr-x-1221", "40", "", "15"],
+        ])
+        err = self.ok(["--api-ledger", api]).stderr
+        self.assertEqual(self.rows()["dr-x-1221"]["api_usd"], "1.5")
+        self.assertIn("1 API ledger row(s) skipped", err)
+        api = self.write_api("api.csv", [["2026-12-14T12:00:00Z", "dr-x-1221", "1.5", "a note", "99"]])
+        self.ok(["--api-ledger", api])
+        self.assertEqual(self.rows()["dr-x-1221"]["api_usd"], "1.5")
+
+    def test_huge_numbers_and_fields_do_not_crash(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("a.jsonl", [
+            assistant_line("m1", "claude-opus-4", dict(USAGE, input_tokens=10 ** 400), ["dr-x-1221"]),
+            '{"type": "assistant", "n": ' + "9" * 5000 + "}",
+        ])
+        self.write_log("fq-run-2026.log", [self.END.format("12-14", "dr-x-1221").replace("turns: 2", "turns: " + "9" * 5000)])
+        self.ok()
+        api = self.write_api("api.csv", [["2026-12-14T12:00:00Z", "dr-x-1221", "x" * 200000]])
+        result = self.run_cli(["--api-ledger", api])
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_usage_without_token_counts_is_skipped_and_counted(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("a.jsonl", [
+            assistant_line("m1", "claude-opus-4", {}, ["dr-x-1221"]),
+            assistant_line("m2", "claude-opus-4", {"input_tokens": 5}, ["dr-x-1221"]),
+        ])
+        self.assertIn("skipped 2", self.ok().stderr)
+        self.assertNotIn("dr-x-1221", self.rows())
+
+    def test_failed_write_keeps_the_old_pair(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("a.jsonl", [assistant_line("m1", "claude-opus-4", USAGE, ["dr-x-1221"])])
+        self.ok()
+        before = self.rows()
+        os.makedirs(os.path.join(self.out, "job-cost.md.tmp"))
+        self.write_transcript("a.jsonl", [assistant_line("m2", "claude-opus-4", dict(USAGE, input_tokens=999), ["dr-x-1221"])])
+        result = self.run_cli([])
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.rows(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "job-cost.csv.tmp")))
+
+    def test_job_ids_that_look_like_pins_or_files(self):
+        for jid in ("k2", "dr-k3-notes", "t-readme.md"):
+            self.add_job(jid)
+        self.write_transcript("a.jsonl", [
+            assistant_line("m1", "claude-opus-4", USAGE, ["see dr-k3-notes-k2"]),
+            user_line("next"),
+            assistant_line("m2", "claude-opus-4", USAGE, ["see t-readme.md"]),
+        ])
+        self.ok()
+        self.assertEqual(sorted(self.rows()), ["dr-k3-notes", "t-readme.md"])
+
+    def test_longest_weight_name_wins(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("a.jsonl", [assistant_line("m1", "claude-opus-4", USAGE, ["dr-x-1221"])])
+        path = os.path.join(self.root, "weights.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"rates": [1, 0, 0, 0], "weights": {"opus": 1, "opus-4": 3}}, fh)
+        self.ok(["--weights", path])
+        self.assertEqual(self.rows()["dr-x-1221"]["direct_units"], "30")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"rate": [1, 0, 0, 0]}, fh)
+        self.assertEqual(self.run_cli(["--weights", path]).returncode, 2)
+
+    def test_input_and_output_rates_are_not_swapped(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("a.jsonl", [
+            assistant_line("m1", "claude-opus-4", dict(USAGE, input_tokens=100, output_tokens=0), ["dr-x-1221"])])
+        self.ok()
+        self.assertEqual(self.rows()["dr-x-1221"]["direct_units"], "100")
+
+    def test_branch_option_and_future_since_are_refused(self):
+        self.assertEqual(self.run_cli(["--branch=--output=x"]).returncode, 2)
+        cmd = [sys.executable, "-I", SCRIPT, "--since", "2999-01-01", "--transcripts", self.transcripts,
+               "--queue", self.queue, "--out", self.out]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("future", result.stderr)
 
 
 if __name__ == "__main__":
