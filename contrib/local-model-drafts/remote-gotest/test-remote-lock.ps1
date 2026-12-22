@@ -177,7 +177,7 @@ function Run-LockCases([string]$Kind) {
   Acquire-Lock $d 'gotest' 't10b' 0 | Out-Null
   Check ($script:lockMade -and (Test-Path $lock)) 'a dead grandchild lets the lock go'
   Release-Lock $lock $script:lockMade $script:lockToken | Out-Null; ClearLock $d
-  # 11. A reused PID with a live descendant is held.
+  # 11. A reused PID with a descendant older than the program that reused it (the dead holder's) is held.
   $d = CaseDir "$Kind-11"
   $pidFile = Join-Path $d 'ping.pid'
   $childScript = Join-Path $d 'child.ps1'
@@ -190,8 +190,11 @@ function Run-LockCases([string]$Kind) {
   Start-Sleep -Milliseconds 500
   $pingId = [int](Get-Content -Raw $pidFile).Trim()
   $lock = MakeLock $d "lane=gotest label=x pid=$($holder.Id) start=$(OldStamp 600)"
+  # The PID's program seems to start only now, after the descendant.
+  function Get-Process { [CmdletBinding()] param([int]$Id) [pscustomobject]@{ Id = $Id; StartTime = (Get-Date) } }
   Acquire-Lock $d 'gotest' 't11' 0 | Out-Null
-  Check (-not $script:lockMade -and (Test-Path $lock)) 'a reused PID with a live descendant is held'
+  Remove-Item function:Get-Process
+  Check (-not $script:lockMade -and (Test-Path $lock)) 'a reused PID with an older live descendant is held'
   HolderStop $holder.Id; HolderStop $pingId; ClearLock $d
   # 12. An unreadable owner.txt is held.
   $d = CaseDir "$Kind-12"
@@ -277,7 +280,7 @@ function Run-LockCases([string]$Kind) {
   $p2 = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $race -PassThru -WindowStyle Hidden
   for ($i = 0; $i -lt 200 -and @(Get-ChildItem -LiteralPath $d -Filter 'ready-*.txt').Count -lt 2; $i++) { Start-Sleep -Milliseconds 100 }
   'go' | Set-Content (Join-Path $d 'go.txt')
-  Wait-Process -Id $p1.Id -Timeout 30; Wait-Process -Id $p2.Id -Timeout 30
+  foreach ($p in $p1, $p2) { Wait-Process -Id $p.Id -Timeout 30 -ErrorAction SilentlyContinue }  # it may be gone already
   Check (@(Get-ChildItem -LiteralPath $d -Filter 'winner-*.txt').Count -eq 1) 'two racers: exactly one wins'
   ClearLock $d
 }
