@@ -289,7 +289,7 @@ def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weight
     tot = {"all": 0.0, "direct": 0.0, "carried": 0.0, "sub": 0.0}
     skipped = 0
     unknown = set()
-    counted = set()
+    counted = {}  # call id -> the job ids it was counted with
     read_count = 0
     for f in files:
         sub = is_sub(f)
@@ -351,6 +351,8 @@ def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weight
                     continue
                 if t >= until:
                     continue  # nothing after the window counts, and a late repeat must not change a call in it
+                if t < since and mid in calls and calls[mid]["t"] >= since:
+                    continue  # the same for a repeat stamped before the window
                 if mid not in calls:
                     calls[mid] = {"t": t, "ids": [], "raw": [], "model": model, "u": usage, "out": -1}
                     order.append(("call", mid))
@@ -375,12 +377,12 @@ def scan(since, until, known, transcripts_dir, pin_names=(), rates=RATES, weight
                     carry = tool_ids(c["raw"], families, pin_names) or carry
                 continue
             if x in counted:
-                carry = list(c["ids"]) or carry
+                carry = list(counted[x]) or carry
                 continue
             units = units_for(c["u"], c["model"], rates, weights)
             if units is None:
                 continue
-            counted.add(x)
+            counted[x] = c["ids"]
             if is_unknown_claude(c["model"], weights):
                 unknown.add(c["model"])
             tot["all"] += units
@@ -577,8 +579,10 @@ def md_cell(value):
 
 
 def write_outputs(out, outputs):
-    """Write every file beside its target, then swap them in, so a failed run leaves the old pair."""
+    """Write every file beside its target, then swap them in, so a failed write leaves the old pair."""
     temps = []
+    if any(os.path.isdir(os.path.join(out, name)) for name, _ in outputs):
+        fail("--out cannot be written: " + out)
     try:
         for name, text in outputs:
             temps.append((os.path.join(out, name + ".tmp"), os.path.join(out, name)))

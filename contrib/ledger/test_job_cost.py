@@ -610,6 +610,27 @@ class JobCostTest(unittest.TestCase):
         row = self.rows()["dr-x-1221"]
         self.assertEqual((row["direct_units"], row["carried_units"]), ("60", "60"))
 
+    def test_copied_call_carries_only_the_jobs_it_was_counted_for(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("a.jsonl", [assistant_line("m1", "claude-opus-4", USAGE, ["other"])])
+        self.write_transcript("b.jsonl", [
+            assistant_line("m1", "claude-opus-4", USAGE, ["dr-x-1221"]),
+            assistant_line("m2", "claude-opus-4", USAGE, ["other"]),
+        ])
+        self.ok()
+        self.assertNotIn("dr-x-1221", self.rows())
+
+    def test_early_repeat_does_not_change_a_call_in_the_window(self):
+        self.add_job("dr-x-1221")
+        self.add_job("dr-y-1221")
+        self.write_transcript("a.jsonl", [
+            assistant_line("m1", "claude-opus-4", USAGE, ["dr-x-1221"]),
+            assistant_at("m1", "claude-opus-4", dict(USAGE, output_tokens=1000), ["dr-y-1221"], "2026-12-12T00:00:00Z"),
+        ])
+        self.ok()
+        self.assertEqual(self.rows()["dr-x-1221"]["direct_units"], "60")
+        self.assertNotIn("dr-y-1221", self.rows())
+
     def test_late_repeat_does_not_change_a_call_in_the_window(self):
         self.add_job("dr-x-1221")
         self.add_job("dr-y-1221")
@@ -732,6 +753,18 @@ class JobCostTest(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.rows(), before)
         self.assertFalse(os.path.exists(os.path.join(self.out, "job-cost.csv.tmp")))
+
+    def test_folder_in_place_of_a_report_keeps_the_old_pair(self):
+        self.add_job("dr-x-1221")
+        self.write_transcript("a.jsonl", [assistant_line("m1", "claude-opus-4", USAGE, ["dr-x-1221"])])
+        self.ok()
+        before = self.rows()
+        os.remove(os.path.join(self.out, "job-cost.md"))
+        os.makedirs(os.path.join(self.out, "job-cost.md"))
+        self.write_transcript("a.jsonl", [assistant_line("m2", "claude-opus-4", dict(USAGE, input_tokens=999), ["dr-x-1221"])])
+        result = self.run_cli([])
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.rows(), before)
 
     def test_job_ids_that_look_like_pins_or_files(self):
         for jid in ("k2", "dr-k3-notes", "t-readme.md"):
