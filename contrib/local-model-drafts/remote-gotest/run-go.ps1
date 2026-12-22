@@ -132,6 +132,14 @@ function Remove-StaleLock {
   } catch {} finally { $guard.Dispose() }
   return (-not (Test-Path -LiteralPath $LockPath))
 }
+function Test-RootWritable {
+  # $true when a folder can be made and removed in $Root, so only the lock's own name is busy.
+  param([string]$Root)
+  $probe = Join-Path $Root ('lock-probe-' + [guid]::NewGuid().ToString('N'))
+  try { New-Item -ItemType Directory -Path $probe -ErrorAction Stop | Out-Null } catch { return $false }
+  try { [IO.Directory]::Delete($probe, $false) } catch {}
+  return $true
+}
 function Acquire-Lock {
   param([string]$Root, [string]$Lane, [string]$Label, [int]$WaitSeconds)
   $lock = Join-Path $Root 'job.lock'
@@ -157,9 +165,18 @@ function Acquire-Lock {
       $token = [guid]::NewGuid().ToString('N')
       $ours = New-Owner $file "lane=$Lane label=$Label pid=$PID start=$([datetime]::UtcNow.ToString('o')) token=$token"
       if ($ours) {
-        $script:lockMade = Get-LockMade $lock
+        for ($i = 0; $i -lt 5; $i++) {
+          $script:lockMade = Get-LockMade $lock
+          if ($script:lockMade) { break }
+          Start-Sleep -Milliseconds 200
+        }
         $script:lockToken = $token
-        if (-not $script:lockMade) { $script:lockError = $true }
+        if (-not $script:lockMade) {
+          # The lock is ours but its time cannot be read, so Release-Lock would refuse it: clear it here by its token.
+          Write-Output 'job-lock: runner failure: the new lock folder cannot be read'
+          if ("$(Read-Owner $file)" -match ('token=' + $token)) { try { [IO.Directory]::Delete($lock, $true) } catch {} }
+          $script:lockError = $true
+        }
         return
       }
       if ($null -eq $ours) {
@@ -169,8 +186,9 @@ function Acquire-Lock {
       }
     } elseif ($why -ne 'held') {
       # Not "already exists": access denied while the old folder is being deleted, or a real failure.
-      if ($quick -le 0) { Write-Output "job-lock: runner failure: $why"; $script:lockError = $true; return }
-      $quick--; Start-Sleep -Milliseconds 200; continue
+      if ($quick -gt 0) { $quick--; Start-Sleep -Milliseconds 200; continue }
+      # Still so after the quick retries: a failure only when no other folder can be made here either.
+      if (-not (Test-RootWritable $Root)) { Write-Output "job-lock: runner failure: $why"; $script:lockError = $true; return }
     }
     $o = Read-Owner $file
     $made = Get-LockMade $lock
@@ -186,6 +204,7 @@ function Acquire-Lock {
       Write-Output "job-lock: waiting for $who"; $nextNote = $sw.Elapsed.TotalSeconds + 600
     }
     Start-Sleep -Milliseconds ([int][Math]::Max(100, [Math]::Min(5000, $left * 1000)))
+    $quick = 5  # a new wait round: the next release gets its own quick retries
   }
 }
 function Release-Lock {

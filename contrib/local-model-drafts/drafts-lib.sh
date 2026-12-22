@@ -248,6 +248,7 @@ fq_grade_wait() {
   case $pause in ''|*[!0-9]*) pause=300 ;; esac
   rm -f "$8/$2.nowait"
   while :; do
+    rm -f "$8/$2.grade.json" "$8/$2.fixgrade.json"  # an earlier try's verdict must not stand for this one
     rc=0; fq_grade_cmd "$@" || rc=$?
     [ "$(fq_verdict "$1" "$2" "$8")" = HELD ] || return "$rc"
     [ "$n" -lt "$tries" ] || return 4

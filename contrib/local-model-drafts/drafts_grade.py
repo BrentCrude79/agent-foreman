@@ -330,10 +330,12 @@ def graded_on_host(wt, job, pkg, files, run_re, cover_path):
     if _conf("DRAFTS_GRADE_HOST") == "local":
         why = "DRAFTS_GRADE_HOST=local"
     elif _conf("DRAFTS_REMOTE_HOST"):
+        held = ()  # catches nothing until remote_grade is imported
         try:
             if TOOLS not in sys.path:
                 sys.path.append(TOOLS)
             import remote_grade
+            held = remote_grade.Held
             runner = remote_grade.Remote(wt, job)
             try:
                 reasons, info = run_checks(runner, wt, pkg, files, run_re, cover_path)
@@ -342,7 +344,7 @@ def graded_on_host(wt, job, pkg, files, run_re, cover_path):
             info["host"] = "remote"
             info["grade_seconds"] = int(time.time() - start)
             return reasons, info
-        except remote_grade.Held:
+        except held:
             raise  # the shared job.lock is held: retry later, never a local fallback
         except Exception as e:  # anything on the remote path is never a test result: grade locally instead
             why = "remote: " + (str(e) or type(e).__name__)[:160]

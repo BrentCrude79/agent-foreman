@@ -251,6 +251,17 @@ function Run-LockCases([string]$Kind) {
   $guard.Close()
   Check ((Remove-StaleLock $lock $owner $made) -eq $true -and (-not (Test-Path $lock)) -and
     (-not (Test-Path ($lock + '.guard')))) 'a left-over guard file does not block, and is cleared'
+  # 17a. A lock name that stays refused though the folder is writable is held (4), not a runner failure (97).
+  $d = CaseDir "$Kind-17a"
+  Check (Test-RootWritable $d) 'a writable root is seen as writable'
+  Check (@(Get-ChildItem -LiteralPath $d).Count -eq 0) 'the probe leaves nothing behind'
+  Check (-not (Test-RootWritable (Join-Path $d 'missing'))) 'a missing root is not writable'
+  function New-Item { [CmdletBinding()] param([string]$ItemType, [string]$Path)
+    if ($Path -like '*job.lock') { throw 'Access to the path is denied.' }
+    Microsoft.PowerShell.Management\New-Item -ItemType $ItemType -Path $Path }
+  $out = @(Acquire-Lock $d 'gotest' 't17a' 0)
+  Remove-Item -LiteralPath function:New-Item
+  Check (-not $script:lockMade -and -not $script:lockError -and ($out -join "`n") -match 'held by') 'a busy lock name is held, not a failure'
   # 18. Two processes racing for one lock: exactly one wins.
   $d = CaseDir "$Kind-18"
   $race = Join-Path $d 'race.ps1'
