@@ -1,0 +1,12 @@
+Here is my review of the two cases.
+
+**CASE slug-clean**
+NOTHING
+**END CASE**
+
+**CASE ttl-cache**
+- **FOUND:** P2 `cache/cache.go:27` | The ttl is already a Duration, so multiplying by time.Second makes the expiry far too late.
+- FOUND: P3 cache/cache.go:35 | Expired entries are never removed from the map.
+**END CASE**
+
+I hope this helps.
