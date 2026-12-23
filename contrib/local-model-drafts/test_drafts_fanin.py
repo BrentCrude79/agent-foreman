@@ -21,6 +21,7 @@ if "--fanin" in sys.argv:
 
 failures = []
 passed = [0]
+skipped = []
 
 
 def check(cond, msg):
@@ -29,6 +30,12 @@ def check(cond, msg):
     else:
         failures.append(msg)
         print("FAIL: " + msg)
+
+
+def skip(msg):
+    """A case this machine cannot run (never counted as a pass)."""
+    skipped.append(msg)
+    print("SKIP: " + msg)
 
 
 class Home:
@@ -57,6 +64,11 @@ class Home:
     def report_md(self, jid, text):
         with open(os.path.join(self.run_dir(jid), "report.md"), "w", encoding="utf-8") as f:
             f.write(text)
+
+    def cut(self, jid, rid=None):
+        """The parent's report-cut.txt, which makes <jid>-rpt its report-only continuation."""
+        with open(os.path.join(self.run_dir(jid), "report-cut.txt"), "w", encoding="utf-8") as f:
+            f.write("continuation: %s\nbranch: none\nbase: abcdef1\nstate: intended\n" % (rid or jid + "-rpt"))
 
     def reason(self, jid, text):
         with open(os.path.join(self.run_dir(jid), "reason.txt"), "w", encoding="utf-8") as f:
@@ -138,11 +150,11 @@ def main():
     h = Home()
     h.group("g3", [tg(1, "internal/a", "one", "g3-t01"), tg(2, "internal/a", "two", "g3-t02"), tg(3, "internal/a", "three", "g3-t03"),
                    tg(4, "internal/a", "four", "g3-t04")])
-    h.job("done", "g3-t01"); h.log("g3-t01", "no verdict, the run was cut\n")
+    h.job("done", "g3-t01"); h.log("g3-t01", "no verdict, the run was cut\n"); h.cut("g3-t01")
     h.job("done", "g3-t01-rpt"); h.log("g3-t01-rpt", "FOUND: reported from the progress blocks\n")
-    h.job("done", "g3-t02")
+    h.job("done", "g3-t02"); h.cut("g3-t02")
     h.job("pending", "g3-t02-rpt")
-    h.job("done", "g3-t03"); h.job("held", "g3-t03-rpt"); h.reason("g3-t03-rpt", "empty result (rc=3)")
+    h.job("done", "g3-t03"); h.cut("g3-t03"); h.job("held", "g3-t03-rpt"); h.reason("g3-t03-rpt", "empty result (rc=3)")
     h.job("done", "g3-t04"); h.log("g3-t04", "NOTHING: covered\n")
     rc, out, err = h.fanin("g3")
     rep = h.report("g3")
@@ -156,7 +168,7 @@ def main():
     # a continuation whose result is a mechanical report (report.md)
     h = Home()
     h.group("g3m", [tg(1, "internal/a", "one", "g3m-t01")])
-    h.job("done", "g3m-t01"); h.job("done", "g3m-t01-rpt")
+    h.job("done", "g3m-t01"); h.cut("g3m-t01"); h.job("done", "g3m-t01-rpt")
     h.report_md("g3m-t01-rpt", "NOTHING: (mechanical, PARTIAL) 2 blocks written, none FOUND; the run was cut at its turn limit\n| STEP 1: DONE a\n")
     rc, _, _ = h.fanin("g3m")
     rep = h.report("g3m") or ""
@@ -174,11 +186,11 @@ def main():
     check("| 1 | internal/a/x: one | g4-t01 | found |" in rep and "| 2 | internal/a/y: two | g4-t01 | found |" in rep, "4 both rows name the job")
     h.close()
 
-    # 5: verdict rules: marks, labels, the last verdict wins, no verdict = found
+    # 5: verdict rules: marks, labels, the last verdict wins; text with no verdict line is "no verdict", not found
     h = Home()
     cases = [("**FOUND:** a bug", "found"), ("Verdict: NOTHING", "nothing"), ("- NOTHING: all clear", "nothing"),
              ("FOUND: first\nNOTHING: second", "nothing"), ("NOTHING: first\nFOUND: second", "found"),
-             ("Report: **FOUND**", "found"), ("we found nothing: really", "found"), ("> `NOTHING: quoted`", "nothing")]
+             ("Report: **FOUND**", "found"), ("we found nothing: really", "no verdict"), ("> `NOTHING: quoted`", "nothing")]
     tgs = []
     for i, (text, _) in enumerate(cases, 1):
         jid = "g5-t%02d" % i
@@ -246,6 +258,8 @@ def main():
     if linked:
         h.fanin("g8", "--queue", q2, "--runs", r2)
         check("secret outside" not in (h.report("g8") or "") and "from the other folder" in (h.report("g8") or ""), "8 a symlinked result file was read")
+    else:
+        skip("8 no symlinks here: the symlinked result file case did not run")
     h.close()
 
     # 9: bad input: exit 1, nothing written
@@ -281,7 +295,75 @@ def main():
     check(not os.path.exists(os.path.join(h.root, "..", "g9.report.md")), "9 a report was written outside groups/")
     h.close()
 
-    print("test_drafts_fanin: %d passed, %d failed (%s)" % (passed[0], len(failures), FANIN))
+    # 10: "no verdict": a finished job with text but no verdict line, one with no report at all, a blank report.md
+    h = Home()
+    h.group("g10", [tg(1, "internal/a", "crashed", "g10-t01"), tg(2, "internal/a", "silent", "g10-t02"),
+                    tg(3, "internal/a", "blank", "g10-t03"), tg(4, "internal/a", "fine", "g10-t04")])
+    h.job("done", "g10-t01"); h.log("g10-t01", "Traceback (most recent call last): the model server died\n")
+    h.job("done", "g10-t02")  # done, and no report.md and no log
+    h.job("done", "g10-t03"); h.report_md("g10-t03", "  \n\n"); h.log("g10-t03", "NOTHING: the log says so\n")
+    h.job("done", "g10-t04"); h.log("g10-t04", "FOUND: x\n")
+    rc, _, _ = h.fanin("g10")
+    rep = h.report("g10") or ""
+    check(rc == 0, "10 no verdict still counts as finished: exit %d" % rc)
+    check("| 1 | internal/a: crashed | g10-t01 | no verdict |" in rep, "10 text without a verdict line: %r" % rep[:500])
+    check("the model server died" in rep, "10 the no-verdict text is shown")
+    check("| 2 | internal/a: silent | g10-t02 | no verdict |" in rep and "left no report text" in rep, "10 a done job with no report at all")
+    check("| 3 | internal/a: blank | g10-t03 | nothing |" in rep and "the log says so" in rep, "10 a blank report.md falls back to the log")
+    check("| 4 | internal/a: fine | g10-t04 | found |" in rep, "10 a job with a verdict")
+    check("no verdict 2" in rep and "Complete: yes, but 2 target(s) have no verdict" in rep, "10 the summary says so: %r" % rep[:400])
+    h.close()
+
+    # 11: a -rpt job is a continuation only when the parent's report-cut.txt names it
+    h = Home()
+    h.group("g11", [tg(1, "internal/a", "one", "g11-t01"), tg(2, "internal/a", "two", "g11-t02"), tg(3, "internal/a", "three", "g11-t03")])
+    h.job("done", "g11-t01"); h.log("g11-t01", "NOTHING: the real result\n")
+    h.job("done", "g11-t01-rpt"); h.log("g11-t01-rpt", "FOUND: a stale continuation nobody named\n")   # no report-cut.txt
+    h.job("pending", "g11-t02")
+    h.job("done", "g11-t02-rpt"); h.log("g11-t02-rpt", "FOUND: planted\n"); h.cut("g11-t02", "g11-t09-rpt")  # names another id
+    h.job("done", "g11-t03"); h.log("g11-t03", "NOTHING: n\n")
+    h.job("pending", "g11-t03-rpt"); h.cut("g11-t03")  # named: the pending continuation stands for the parent
+    rc, _, _ = h.fanin("g11")
+    rep = h.report("g11") or ""
+    check("| 1 | internal/a: one | g11-t01 | nothing |" in rep and "stale continuation" not in rep, "11 an unnamed -rpt replaced its job: %r" % rep[:500])
+    check("| 2 | internal/a: two | g11-t02 | waiting |" in rep and "planted" not in rep, "11 a -rpt named for another id replaced its job")
+    check("| 3 | internal/a: three | g11-t03 (via g11-t03-rpt) | waiting |" in rep and rc == 3, "11 a named continuation does not stand for its job (exit %d)" % rc)
+    h.close()
+
+    # 12: load_group enforces the enqueuer's limits; a trailing newline never passes
+    h = Home()
+    many = [tg(i, "internal/a", "t%d" % i, "g12-t%02d" % i) for i in range(1, 52)]
+    h.group("g12", many)
+    check(h.fanin("g12")[0] == 1 and h.report("g12") is None, "12 51 targets were accepted")
+    h.group("g12", many[:50])
+    check(h.fanin("g12")[0] in (0, 3), "12 50 targets were refused")
+    h.group("g12b", [tg(1, "internal/a", "one", "other-t01")])
+    check(h.fanin("g12b")[0] == 1 and h.report("g12b") is None, "12 another group's job id was accepted")
+    h.group("g12c", [tg(1, "internal/a", "one", "g12c-t01"), tg(2, "internal/b", "one", "g12c-t02")])
+    check(h.fanin("g12c")[0] in (0, 3), "12 the same target text in two packages is not a duplicate")
+    h.group("g12d", [tg(1, "internal/a", "same", "g12d-t01"), tg(2, "internal/a", "same", "g12d-t02")])
+    check(h.fanin("g12d")[0] == 1 and h.report("g12d") is None, "12 a duplicate target was accepted")
+    h.group("g12e", [tg(1, "internal/a", "x" * 301, "g12e-t01")])
+    check(h.fanin("g12e")[0] == 1, "12 a 301-character target was accepted")
+    h.group("g12f", [tg(1, "internal/" + "a" * 200, "x", "g12f-t01")])
+    check(h.fanin("g12f")[0] == 1, "12 a 209-character package was accepted")
+    h.group("g12g", [tg(1, "internal/a", "x", "g12g-t01\n")])
+    check(h.fanin("g12g")[0] == 1, "12 a job id with a trailing newline was accepted")
+    h.group("g12h", [tg(1, "internal/a", "x", "g12h-t00")])
+    check(h.fanin("g12h")[0] == 1, "12 job number 00 was accepted")
+    # a file over 4 MiB whose first 4 MiB is valid JSON is refused, not read cut
+    path = os.path.join(h.root, "groups", "g12i.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "id": "g12i", "targets": [tg(1, "internal/a", "x", "g12i-t01")]}, f)
+        f.write(" " * ((4 << 20) + 16))
+    check(h.fanin("g12i")[0] == 1 and h.report("g12i") is None, "12 an oversize group file was read cut")
+    r = subprocess.run([sys.executable, "-I", FANIN, "--home", h.root, "--group", "g12j\n"], capture_output=True, text=True, encoding="utf-8")
+    check(r.returncode == 1, "12 a group id with a trailing newline: exit %d" % r.returncode)
+    h.close()
+
+    print("test_drafts_fanin: %d passed, %d failed, %d skipped (%s)" % (passed[0], len(failures), len(skipped), FANIN))
+    for s in skipped:
+        print("  skipped: " + s)
     return 1 if failures else 0
 
 

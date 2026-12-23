@@ -132,13 +132,21 @@ evidence. The combined brief is written to the run folder (`brief-sent.md`); the
 changed. A brief that already mentions `fq-progress.md` gets no second section; `DRAFTS_PROGRESS=0` turns the section
 off (the model is then not asked, and a stray file is still handled as below).
 
-Right after every model run, whatever its outcome, the runner copies at most 200000 bytes of the worktree's
-`fq-progress.md` to `runs/<id>/progress.md` (through a `.tmp` file), then removes the original and unstages it. An
-earlier attempt's `progress.md` is dropped first, unless this attempt never started (exit 6 or 7). A symlink is removed,
-never copied or followed; a worktree folder that is itself a symlink is left alone; if the copy fails the original stays
-and a line is logged. The file never reaches a commit (`fq_commit_draft` unstages it first), a patch, the changed-file
-check (`fq_has_changes`) or the fix-test grader's change list. (`run-model-task.ps1` writes its own patch file into the
-state folder after a run, with every file the worktree holds; that patch is for reading, nothing consumes it.)
+Right after every model run, whatever its outcome, the runner copies the worktree's `fq-progress.md` to
+`runs/<id>/progress.md` (through a `.tmp` file), then removes the original and unstages it. A file over 200000 bytes
+keeps its first 60000 and its last 139000 bytes with a `[cut: N bytes left out]` line between, and the cut is logged.
+An earlier attempt's `progress.md` is dropped first. When the attempt never started (exit 6 or 7) neither that file nor
+the worktree's is touched. A symlink is removed, never copied or followed; a worktree folder that is itself a symlink is
+left alone. `fq_save_progress` returns 0 when the file was saved or there was none, and 1 when a current file could not
+be saved (the copy failed, or `progress.md` is a directory): the original stays, a line is logged, and a job that came back
+with no result is then held with its worktree kept, never cleaned up or turned into a report from stale text. The file
+never reaches a commit (`fq_commit_draft` takes it out of the index first; if that reset fails, or the file is still
+staged afterwards, the commit is refused; a worktree whose HEAD already holds `fq-progress.md` while the job's base does
+not is held with that reason), a patch, the changed-file check (`fq_has_changes`) or the fix-test grader's change list.
+(`run-model-task.ps1` writes its own patch file into the state folder after a run, with every file the worktree holds;
+that patch is for reading, nothing consumes it.) A brief that cannot be read, or is empty, is never sent: the job fails
+(`fq_run_job`), and no brief producer (`fq_progress_brief`, `fq_report_brief`, `fq_continue`, the enqueuer) writes a brief
+without the task.
 
 The report point. Every job except a draft (`dr-*`, which `fq_continue` handles) and except a report-only continuation
 runs with `turns * DRAFTS_REPORT_POINT / 100` turns (rounded down, at least 1; the reduced number is logged). When such
@@ -146,19 +154,31 @@ a job ends at its cap (exit 3, or an `Outcome: max_turns` line the runner wrote)
 queues exactly one report-only continuation `<id>-rpt` (same base, package and repository key; kind `hunt`, or
 `logtriage` in another repository, where nothing else is allowed; `DRAFTS_REPORT_TURNS` turns; first in line). Its brief
 holds the original's `GPL clean room`, non-ASCII and grade lines, an instruction to do no new work and write the report
-from the progress blocks, the original's report section, and the progress blocks (printable ASCII, at most 60000 bytes,
-under a heading that says they are data; they are streamed through `tr` and `head`, never expanded or used as a format).
+from the progress blocks, the original's report section, and the progress blocks (printable ASCII, at most 60000 bytes
+counted after CR removal, under a heading that says they are data; they are streamed through `tr` and `head`, never
+expanded or used as a format). The report section starts only at a markdown heading or a bold line whose text is
+`Report`, `Report format`, `Report shape`, `Final report` or `Final message` (any case, an optional colon), outside code
+fences, and ends at the next heading; with none, the brief's last 40 lines are used.
 The order is: the partial work is committed on `drafts-cut/<id>-<stamp>` (a failed commit holds the job with its worktree
-kept and queues nothing), the brief is written through `.tmp` and `mv`, the job is queued, `runs/<id>/report-cut.txt` names
-the continuation and the branch, the worktree is cleaned up, and the parent moves to `done/`. A crash between two steps
-loses no work and cannot queue twice (a rerun finds `<id>-rpt` and refuses a second). This is not an empty result for the
-stop-after-three counter. The runner refuses, and handles the job as an empty result, when the id would be over 60
-characters, when `<id>-rpt` is already pending, running, done or held, or when the original brief is gone. A report-only
-job is never chained, is not failed for lacking a test file (no replay, no gate-line demand; it must change no file),
-shows as a continuation in `status` and in its `result` log line. If it too comes back empty, the runner writes a
-mechanical report from the parent's `progress.md` with no model call (`FOUND:` from the first `STEP n: FOUND`, else
-`NOTHING: (mechanical, PARTIAL) ...`, the kept branch and its diff stat, the blocks quoted); with no `STEP` block at all
-the job is held as empty. `DRAFTS_REPORT_POINT=100` turns all of this off.
+kept and queues nothing), the brief is written through `.tmp` and `mv`, `runs/<id>/report-cut.txt` is written with
+`state: intended` (the continuation, the branch, the base and the parent's job file name), the job is queued (by the
+enqueuer with `--continuation`), the worktree is cleaned up, and the parent moves to `done/` (the move is checked: when it
+fails the claim marker stays, the failure is logged and no success line is written). A job named `<id>-rpt` is a
+continuation only when the parent's `report-cut.txt` names it (runner and fan-in); otherwise it is an ordinary job, and
+the enqueuer refuses a user id ending in `-rpt` without `--continuation`. A crash between two steps loses no work and
+cannot queue twice: when a job starts, or the report point finds `<id>-rpt` already queued, and `report-cut.txt` names
+that continuation for the same base and job file, the parent is already handled: it moves to `done/`, is not run again
+and is not counted as an empty result. A continuation is not picked while its parent is still in `running/`. If the
+enqueuer fails, the brief and the note are deleted only when no job of that id exists. A queue folder that cannot be
+listed (`fq_job_where` returns 1) means "not known": nothing is queued and the job is held. This is not an empty result
+for the stop-after-three counter. The runner refuses, and handles the job as an empty result, when the id would be over
+60 characters, when `<id>-rpt` is already pending, running, done or held (and not named as above), or when the original
+brief is gone or empty. A report-only job is never chained, is not failed for lacking a test file (no replay, no gate-line
+demand; it must change no file), shows as a continuation in `status` and in its `result` log line. If it too comes back
+empty, the runner writes a mechanical report from the parent's `progress.md` with no model call (`FOUND:` from the first
+`STEP n: FOUND`, else `NOTHING: (mechanical, PARTIAL) ...`, the kept branch and its diff stat, the blocks quoted; a line
+holding the template text `<one line>` is not a block); with no `STEP` block at all the job is held as empty.
+`DRAFTS_REPORT_POINT=100` turns all of this off.
 
 ## Fan-out and fan-in
 
@@ -167,9 +187,20 @@ several jobs. FILE is UTF-8 text, one target per line as `<package path><TAB><on
 are ignored; 1 to 50 targets; each package follows the `--pkg` rules; a control character, a duplicate (same package and
 target) or a target over 300 characters is refused with its line number. `--pkg` and `--targets` are not given together; a
 plain request works as before. The jobs are `G-t01`, `G-t02`, ..., each with its own brief `G-tNN.md` (the original, then
-`## Your one target (added by the enqueuer)`, the package and the target). All or nothing: everything is checked first,
-the briefs and `groups/G.json` (version, id, kind, base, targets with their job ids) are written before any job file
-appears, and what was written is removed if a later write fails. The original brief is never changed.
+`## Your one target (added by the enqueuer)`, the package and the target). The original brief is never changed, and an
+empty original is refused. Everything is checked first (a queue folder that cannot be listed refuses the request). Then the
+group is reserved with an exclusive create of `groups/G.json.new`, so a second enqueue of the same id is refused; briefs
+and temporary files are created exclusively under names with a random part; the briefs and the final `groups/G.json`
+(version, id, kind, base, targets with their job ids) are in place before any job file is visible. The job files are then
+renamed into `pending/` one after another: **the jobs become visible one after another, not all at once**, and a runner
+may start the first while the last is still being renamed. If a write fails (or the enqueue is interrupted), a job already
+in `pending/` is renamed back to a hidden name first; if that fails a runner has claimed it, so its brief and the group
+file stay, and the message says exactly which jobs are queued and which files could not be removed (exit 4; it never says
+"nothing was queued" when that is not certain). A `groups/G.json.new` left behind by a dead enqueue, older than 10
+minutes and with no job of that id in any queue folder, is taken over together with its briefs. A crash after the group
+file was placed but before every job was renamed leaves the group file: remove it and the briefs by hand before reusing
+the id. There is no directory fsync on Windows. The targets file is written by you or reviewed by you: its text goes into
+the briefs the model reads, so treat it as instructions to the model, not as data.
 
 `DRAFTS_FANOUT` (or `--fanout`) picks the shape, and can be set per lane with `DRAFTS_FANOUT_<AGENT>`:
 
@@ -181,15 +212,20 @@ appears, and what was written is removed if a later write fails. The original br
 - `off`: one job with every target listed in its brief.
 
 `drafts_fanin.py --home DIR --group G` writes `groups/G.report.md` (through a temporary file and a replace): a table of
-target, job and state (found, nothing, held, waiting), then each job's result block in target order (a block over 20000
-characters is cut with a note). A job that has a report-only continuation is represented by it. Exit 0 = complete, 3 =
-some job is still waiting, 1 = bad input. Result text is only ever data: fenced, never executed, never used as a path.
-The runner calls it after a job whose id ends in `-tNN` (and has a group file) finishes or is held; a failure there is
-logged and never affects the job.
+target, job and state (found, nothing, held, no verdict, waiting), then each job's result block in target order (a block
+over 20000 characters is cut with a note). A job that has a report-only continuation is represented by it, when the job's
+own `report-cut.txt` names it. `no verdict` is a finished job whose result has no `FOUND:` or `NOTHING:` line, or that left
+no report at all (a blank `report.md` falls back to the log); it is listed, and `Complete:` says how many targets have none.
+Exit 0 = complete, 3 = some job is still waiting, 1 = bad input. The group file must hold what the enqueuer writes: at most
+50 targets, job ids `G-tNN` of this group, no duplicate target, a package of at most 200 and a target of at most 300
+characters, and at most 4 MiB. Result text is only ever data: fenced, never executed, never used as a path.
+The runner calls it after a job whose id ends in `-tNN` (or `-tNN-rpt`) and that has a group file finishes or is held; a
+failure there is logged and never affects the job.
 
 ## Continuations, top-up, combine
 
-A job that runs out of turns is queued again as `<root>-k<n>`, up to `CONT_MAX=2` links, so the model continues in
+A draft (`dr-*`) that runs out of turns is queued again as `<root>-k<n>`, up to `DRAFTS_CHAIN_MAX` links (default 3;
+`DRAFTS_CONT_MAX` is read as a second name when it is unset; a whole number from 1 to 99), so the model continues in
 its own worktree. A chain that runs out again is left for the reviewer as it stands. Only the last link of a chain
 is relayed.
 
@@ -344,3 +380,7 @@ Run each from this folder with bash. Set `DRAFTS_PYTHON` to a working Python 3 (
     bash test-progress.sh  bash test-reportcut.sh  bash test-fanout.sh  python -I test_drafts_fanin.py
     python -I test_remote_grade.py     (add --live only with a real DRAFTS_REMOTE_HOST)
     python -I test_drafts_grade_forbidden.py
+
+Each of `test-progress.sh`, `test-reportcut.sh`, `test-fanout.sh` and `test_drafts_fanin.py` prints its passes, failures
+and skips; a skip is a case the machine cannot run (for example no symlinks, or a folder that stays writable after
+`chmod`) and is never counted as a pass.

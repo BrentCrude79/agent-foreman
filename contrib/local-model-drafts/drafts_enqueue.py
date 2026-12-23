@@ -12,7 +12,10 @@ Job file: <queue>/pending/<prio>-<open>-<yyyymmddHHMMSS>-<id>.job, one line of t
 open: 0 = open-area job (sorts first inside its priority class), 1 = not.
 Settings (drafts.env, or the environment): DRAFTS_HOME, DRAFTS_ROOT (queue root, default <home>/queue),
 DRAFTS_BRIEFS (brief folder, default <home>/briefs), DRAFTS_REPOS, DRAFTS_PKG_ROOTS, DRAFTS_GATE_REPO, DRAFTS_FANOUT.
-Exit 0 = written (prints the path), 2 = refused (prints why).
+Exit 0 = written (prints the path), 2 = refused (prints why), 4 = a fan-out failed half way and something is left
+behind (the message lists which jobs are queued and which files could not be removed).
+An id ending in -rpt is for the runner's report-only continuations: it is refused unless --continuation is given (the
+runner passes it; it names a single job, never together with --targets).
 
 Fan-out (--targets FILE, hunt and logtriage only, not together with --pkg): FILE is UTF-8 text, one target per line as
 <package path><TAB><one-line target>; blank lines and lines starting with # are ignored; 1 to 50 targets; each package is
@@ -22,16 +25,24 @@ that agent, see DRAFTS_AGENTS, wins over DRAFTS_FANOUT):
   on     one job per target (default; for local models)
   areas  targets of one area (the first two components of the package path) share one job
   off    one job holding every target
-The jobs are <id>-t01, <id>-t02, ... each with its own brief <id>-tNN.md (the original brief, then the target). All or
-nothing: everything is checked first, the briefs and the group file <home>/groups/<id>.json are written before any job
-file appears, and what was written is removed again when a later write fails.
+The jobs are <id>-t01, <id>-t02, ... each with its own brief <id>-tNN.md (the original brief, then the target).
+Order: everything is checked first; the group is reserved with an exclusive create of <home>/groups/<id>.json.new (a second
+enqueue of the same id is refused); the briefs and the final group file <home>/groups/<id>.json are in place before any
+job file is visible; the job files are written under hidden names and then renamed into pending/ one after another, so
+the jobs become visible one after another, not all at once. A failure (or Ctrl-C) rolls back: a job already in pending/ is
+renamed back to a hidden name first; one that cannot be (a runner has claimed it) stays, with its brief and the group
+file, and the message says so (exit 4). A leftover .json.new older than 10 minutes with no job of that id anywhere is taken
+over together with its briefs. A queue folder that cannot be listed refuses the request.
 """
 import argparse
 import datetime
+import errno
 import json
 import os
 import re
+import secrets
 import sys
+import time
 import unicodedata
 
 
@@ -80,13 +91,66 @@ FANOUT_MODES = ("on", "areas", "off")
 MAX_TARGETS = 50
 MAX_TARGET_CHARS = 300
 MAX_TARGETS_BYTES = 1 << 20
+MAX_PKG_CHARS = 200
 MAX_ID = 60
+QUEUE_FOLDERS = ("pending", "running", "done", "held")
+STALE_NEW_SECONDS = 600  # a leftover groups/<id>.json.new older than this may be taken over
 
 
+class Refuse(Exception):
+    """A check failed before anything was written (or after a reservation that the caller releases)."""
 
-def fail(msg):
+
+def fail(msg, code=2):
     print("refused: " + msg)
-    sys.exit(2)
+    sys.exit(code)
+
+
+def rnd():
+    return secrets.token_hex(4)
+
+
+def excl_open(path):
+    """Create path for writing, exclusively (O_EXCL: refuses when anything, a link included, is already there)."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    return os.fdopen(os.open(path, flags, 0o644), "wb")
+
+
+def try_remove(path, failed=None):
+    """Remove a file; a failure is recorded in `failed` (a list) when one is given."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        if failed is not None:
+            failed.append("%s (%s)" % (path, e.strerror or type(e).__name__))
+
+
+def fsync_dir(path):
+    """Best effort (not available on Windows): make the renames in a folder durable."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def place_new(tmp, final):
+    """Put tmp at final, never replacing a file that is already there; tmp is gone afterwards."""
+    try:
+        os.link(tmp, final)
+    except FileExistsError:
+        raise
+    except OSError:  # no hard links on this file system: check, then rename
+        if os.path.lexists(final):
+            raise FileExistsError(errno.EEXIST, "File exists", final)
+        os.rename(tmp, final)
+        return
+    try_remove(tmp)
 
 
 def safe_path(p):
@@ -98,7 +162,7 @@ def pkg_ok(repo, pkg):
     no trailing slash); another repository may give "-" (no package)."""
     if repo != DEFAULT_REPO and pkg == "-":
         return True
-    return bool(PKG_RE.match(pkg)) and safe_path(pkg)
+    return bool(PKG_RE.fullmatch(pkg)) and safe_path(pkg)
 
 
 def add_gate_note(brief_path, base):
@@ -114,24 +178,32 @@ def add_gate_note(brief_path, base):
         note = gate_blocked_files.note_for_brief(_conf("DRAFTS_GATE_REPO") or dict(REPO_TABLE).get(DEFAULT_REPO, ""), base, text)
         if not note:
             return
-        tmp = brief_path + ".gatenote.tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text.rstrip("\n") + "\n\n" + note)
-        os.replace(tmp, brief_path)
+        tmp = "%s.gatenote.%s.tmp" % (brief_path, rnd())
+        try:
+            with open(tmp, "x", encoding="utf-8", newline="\n") as f:
+                f.write(text.rstrip("\n") + "\n\n" + note)
+            os.replace(tmp, brief_path)
+        except BaseException:
+            try_remove(tmp)
+            raise
         print("gate note: %d named files the gate refuses" % note.count("\n- "))
     except Exception as e:  # the note is a help, not a gate
         print("gate note skipped: %s" % type(e).__name__)
+
+
+def list_folder(d):
+    """The names in a queue folder; one that cannot be listed refuses the request (it is not read as empty)."""
+    try:
+        return os.listdir(os.path.join(ROOT, d))
+    except OSError as e:
+        raise Refuse("cannot list the queue folder %s: %s" % (d, e.strerror or type(e).__name__))
 
 
 def job_where(jid, folders):
     """The first of the queue folders holding a job file for this id, or ""."""
     suffix = "-" + jid + ".job"
     for d in folders:
-        try:
-            names = os.listdir(os.path.join(ROOT, d))
-        except OSError:
-            continue
-        for n in names:
+        for n in list_folder(d):
             if n.endswith(suffix) and n.split("-", 3)[-1] == jid + ".job":
                 return d
     return ""
@@ -171,6 +243,8 @@ def read_targets(path, repo):
             fail("targets file line %d: the target is empty" % n)
         if len(target) > MAX_TARGET_CHARS:
             fail("targets file line %d: the target is %d characters (max %d)" % (n, len(target), MAX_TARGET_CHARS))
+        if len(pkg) > MAX_PKG_CHARS:
+            fail("targets file line %d: the package is %d characters (max %d)" % (n, len(pkg), MAX_PKG_CHARS))
         if not pkg_ok(repo, pkg):
             fail("targets file line %d: the package must be a path under one of %s (no .., no trailing slash)"
                  % (n, PKG_ROOTS.replace("|", ", ")))
@@ -255,26 +329,101 @@ def job_brief(original, items, mode):
 
 
 def put(made, path, data):
-    """Write a file through a hidden .tmp and os.replace; the path is recorded in `made` once it is in place."""
+    """Write a file through a hidden tmp (created exclusively, random name) and place it without replacing anything; the
+    path is recorded in `made` once it is in place."""
     d, n = os.path.split(path)
-    tmp = os.path.join(d, "." + n + ".tmp")
+    tmp = os.path.join(d, ".%s.%s.tmp" % (n, rnd()))
     try:
-        with open(tmp, "wb") as f:
+        with excl_open(tmp) as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        place_new(tmp, path)
     except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        try_remove(tmp)
         raise
     made.append(path)
 
 
+def take_over_stale(gid, new_path):
+    """A groups/<gid>.json.new left by an enqueue that died: taken over (with the briefs <gid>-tNN.md) only when it is older
+    than STALE_NEW_SECONDS and no job of that id is in any queue folder. True = the reservation is gone, try again."""
+    try:
+        age = time.time() - os.stat(new_path).st_mtime
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if age < STALE_NEW_SECONDS:
+        return False
+    pat = re.compile(r"[123]-[01]-[0-9]{14}-" + re.escape(gid) + r"-t[0-9]{2}\.job")
+    for d in QUEUE_FOLDERS:
+        if any(pat.fullmatch(n) for n in list_folder(d)):
+            return False
+    aside = "%s.gone.%s" % (new_path, rnd())
+    try:
+        os.rename(new_path, aside)  # one rename wins; a loser sees the file gone
+    except OSError:
+        return False
+    try_remove(aside)
+    bpat = re.compile(r"\.?" + re.escape(gid) + r"-t[0-9]{2}\.md(\.[0-9a-f]+\.tmp)?")
+    try:
+        names = os.listdir(BRIEFS)
+    except OSError:
+        return False
+    failed = []
+    for n in names:
+        if bpat.fullmatch(n):
+            try_remove(os.path.join(BRIEFS, n), failed)
+    return not failed
+
+
+def reserve_group(gid, group_path):
+    """Reserve the group: an exclusive create of groups/<gid>.json.new. Returns (open file, its path); refuses when the
+    group exists or another enqueue holds the reservation."""
+    try:
+        os.makedirs(GROUPS, exist_ok=True)
+    except OSError as e:
+        raise Refuse("cannot make %s: %s" % (GROUPS, e.strerror or type(e).__name__))
+    new_path = group_path + ".new"
+    for attempt in (1, 2):
+        if os.path.lexists(group_path):
+            raise Refuse("a group with id %s already exists (%s)" % (gid, group_path))
+        try:
+            f = excl_open(new_path)
+        except FileExistsError:
+            if attempt == 2 or not take_over_stale(gid, new_path):
+                raise Refuse("a group with id %s is already being written (%s exists; one older than %d minutes with no "
+                             "job of that id is taken over)" % (gid, new_path, STALE_NEW_SECONDS // 60))
+            continue
+        except OSError as e:
+            raise Refuse("cannot reserve the group %s: %s" % (gid, e.strerror or type(e).__name__))
+        if os.path.lexists(group_path):  # finished by another enqueue between the check and the reserve
+            f.close()
+            try_remove(new_path)
+            raise Refuse("a group with id %s already exists (%s)" % (gid, group_path))
+        return f, new_path
+    raise Refuse("a group with id %s is already being written (%s)" % (gid, new_path))
+
+
+def plan_checked(a, targets, mode):
+    """The jobs of the request, each checked: no job of that id in any queue folder, no brief of that name."""
+    jobs = []
+    for i, items in enumerate(plan_jobs(mode, targets), 1):
+        jid = "%s-t%02d" % (a.id, i)
+        where = job_where(jid, QUEUE_FOLDERS)
+        if where:
+            raise Refuse("a job with id %s is already in %s" % (jid, where))
+        bname = jid + ".md"
+        if os.path.lexists(os.path.join(BRIEFS, bname)):
+            raise Refuse("brief %s already exists in %s" % (bname, BRIEFS))
+        jobs.append({"id": jid, "brief": bname, "items": items, "pkg": job_pkg(mode, items)})
+    return jobs
+
+
 def fan_out(a, files):
-    """One request, many jobs; all or nothing (see the module docstring). Exits 0 when written, 2 when refused."""
+    """One request, many jobs (see the module docstring for the order and the rollback). Exits 0 when written, 2 when
+    refused, 4 when a failure left something behind."""
     if len(a.id) + 4 > MAX_ID:
         fail("id must be at most %d characters for a fan-out (each job gets -tNN)" % (MAX_ID - 4))
     targets = read_targets(a.targets, a.repo)
@@ -285,19 +434,18 @@ def fan_out(a, files):
             original = f.read()
     except OSError:
         fail("brief %s cannot be read in %s" % (a.brief, BRIEFS))
+    if not original.strip():
+        fail("brief %s is empty: a job without its task is never queued" % a.brief)
     group_path = os.path.join(GROUPS, a.id + ".json")
-    if os.path.exists(group_path):
-        fail("a group with id %s already exists (%s)" % (a.id, group_path))
-    jobs = []
-    for i, items in enumerate(plan_jobs(mode, targets), 1):
-        jid = "%s-t%02d" % (a.id, i)
-        where = job_where(jid, ("pending", "running", "done", "held"))
-        if where:
-            fail("a job with id %s is already in %s" % (jid, where))
-        bname = jid + ".md"
-        if os.path.lexists(os.path.join(BRIEFS, bname)):
-            fail("brief %s already exists in %s" % (bname, BRIEFS))
-        jobs.append({"id": jid, "brief": bname, "items": items, "pkg": job_pkg(mode, items)})
+    grp = new_path = None
+    try:
+        grp, new_path = reserve_group(a.id, group_path)
+        jobs = plan_checked(a, targets, mode)
+    except Refuse as e:
+        if grp is not None:
+            grp.close()
+            try_remove(new_path)
+        fail(str(e))
     group = {
         "version": 1, "id": a.id, "kind": a.kind, "base": a.base, "fanout": mode,
         "targets": [{"line": t["line"], "package": t["package"], "target": t["target"], "job": j["id"]}
@@ -305,42 +453,91 @@ def fan_out(a, files):
     }
     group["targets"].sort(key=lambda t: t["line"])
     stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
-    made, pending_tmp, placed = [], [], []
+    made, pending_tmp, placed = [], [], []  # placed: (final path, job id)
     try:
         for j in jobs:  # the briefs
             put(made, os.path.join(BRIEFS, j["brief"]), job_brief(original, j["items"], mode))
-        os.makedirs(GROUPS, exist_ok=True)
-        put(made, group_path, (json.dumps(group, indent=1) + "\n").encode("ascii"))
         if a.kind == "logtriage" and a.repo == DEFAULT_REPO:
             for j in jobs:
                 add_gate_note(os.path.join(BRIEFS, j["brief"]), a.base)
-        # Every job file is written under a hidden name first; the renames come last, so no job file appears
-        # before the briefs, the group file and all the other job files are on disk.
+        fsync_dir(BRIEFS)
+        # The group file: written into the reservation, then renamed to its final name. It is in place before any job file
+        # is visible.
+        grp.write((json.dumps(group, indent=1) + "\n").encode("ascii"))
+        grp.flush()
+        os.fsync(grp.fileno())
+        grp.close()
+        made.append(group_path)
+        os.replace(new_path, group_path)
+        new_path = None
+        fsync_dir(GROUPS)
+        # Every job file is written under a hidden name first (not *.job, so the runner never sees it half-written); the
+        # renames into pending/ come last, one after another.
         for j in jobs:
             name = "%s-%d-%s-%s.job" % (a.prio, 0 if a.open else 1, stamp, j["id"])
             fields = [j["id"], a.kind, j["brief"], a.base, a.turns, j["pkg"], a.other, a.tags, files, a.regex]
             if a.repo != DEFAULT_REPO:
                 fields.append(a.repo)
             final = os.path.join(ROOT, "pending", name)
-            tmp = os.path.join(ROOT, "pending", "." + name + ".tmp")  # not *.job, so the runner never sees it half-written
-            pending_tmp.append((tmp, final))
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                f.write(" ".join(fields) + "\n")
+            tmp = os.path.join(ROOT, "pending", ".%s.%s.tmp" % (name, rnd()))
+            pending_tmp.append((tmp, final, j["id"]))
+            with excl_open(tmp) as f:
+                f.write((" ".join(fields) + "\n").encode("utf-8"))
                 f.flush()
                 os.fsync(f.fileno())
-        for tmp, final in pending_tmp:
+        fsync_dir(os.path.join(ROOT, "pending"))
+        for tmp, final, jid in pending_tmp:
             os.replace(tmp, final)
-            placed.append(final)
-    except Exception as e:
-        for p in [t for t, _ in pending_tmp] + placed + made:
+            placed.append((final, jid))
+    except BaseException as e:  # Exception, and Ctrl-C and the like
+        why = ("interrupted" if isinstance(e, KeyboardInterrupt)
+               else e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__)
+        failed, queued = [], []
+        try:
+            grp.close()
+        except Exception:
+            pass
+        if new_path:
+            try_remove(new_path, failed)
+        done_finals = set(f for f, _ in placed)
+        for tmp, final, jid in pending_tmp:
+            # a job renamed into pending/ whose bookkeeping did not run (the failure came right after the rename) counts
+            if final not in done_finals and os.path.lexists(final) and not os.path.lexists(tmp):
+                placed.append((final, jid))
+                done_finals.add(final)
+            elif final not in done_finals:
+                try_remove(tmp, failed)
+        for final, jid in placed:
+            # back to a hidden name first: if that fails a runner has claimed the job (or it cannot be moved), so it stays
+            hidden = os.path.join(os.path.dirname(final), ".%s.%s.undo" % (os.path.basename(final), rnd()))
             try:
-                os.remove(p)
+                os.rename(final, hidden)
             except OSError:
-                pass
-        fail("could not write the fan-out (%s); nothing was queued" % (e.strerror if isinstance(e, OSError) and e.strerror else type(e).__name__))
-    for final in placed:
-        print(final)
-    print("group %s: %d targets in %d jobs (fanout %s): %s" % (a.id, len(targets), len(jobs), mode, group_path))
+                queued.append(jid)
+                continue
+            try_remove(hidden, failed)
+        keep = set(j["brief"] for j in jobs if j["id"] in queued)
+        for p in made:
+            if queued and p == group_path:
+                continue
+            if os.path.dirname(p) == BRIEFS and os.path.basename(p) in keep:
+                continue
+            try_remove(p, failed)
+        msg = "could not write the fan-out (%s)" % why
+        if queued:
+            msg += ("; these jobs are queued and could not be taken back (a runner has claimed them, or they could not be "
+                    "moved): %s; their briefs and the group file %s were kept" % (", ".join(queued), group_path))
+        else:
+            msg += "; nothing was queued"
+        if failed:
+            msg += "; these files could not be removed: %s" % "; ".join(failed)
+        fail(msg, 4 if queued or failed else 2)
+    try:
+        for final, _ in placed:
+            print(final)
+        print("group %s: %d targets in %d jobs (fanout %s): %s" % (a.id, len(targets), len(jobs), mode, group_path))
+    except OSError:
+        pass  # a closed pipe: the group is queued all the same
 
 
 def main():
@@ -360,6 +557,7 @@ def main():
     ap.add_argument("--repo", default=DEFAULT_REPO)  # a key in DRAFTS_REPOS that the runner maps to a repository
     ap.add_argument("--targets", default=None)  # fan-out: a file of <package><TAB><target> lines
     ap.add_argument("--fanout", default=None)  # on|areas|off, overriding DRAFTS_FANOUT for this request
+    ap.add_argument("--continuation", action="store_true")  # the runner's report-only continuation: the one id ending in -rpt
     try:
         a = ap.parse_args()
     except SystemExit:
@@ -369,15 +567,27 @@ def main():
         fail("prio must be 1, 2 or 3")
     if a.kind not in KINDS:
         fail("kind must be one of " + ", ".join(KINDS))
-    if not ID_RE.match(a.id) or len(a.id) > MAX_ID:
+    if not ID_RE.fullmatch(a.id) or len(a.id) > MAX_ID:
         fail("id must match [a-z0-9-]+ (max 60)")
-    if a.kind in ("cover", "testgap") and not COVER_ID_RE.match(a.id):
+    if a.id.endswith("-rpt") and not a.continuation:
+        fail("an id ending in -rpt is reserved for the runner's report-only continuations (--continuation)")
+    if a.continuation and (not a.id.endswith("-rpt") or a.targets is not None):
+        fail("--continuation is for one job whose id ends in -rpt, and not with --targets")
+    if a.kind in ("cover", "testgap") and not COVER_ID_RE.fullmatch(a.id):
         fail("a %s id must look like fa<tag><NN> (two final digits), as the grader derives the test file from it" % a.kind)
-    if not BRIEF_RE.match(a.brief):
+    if not BRIEF_RE.fullmatch(a.brief):
         fail("brief must be a plain file name ending .md")
-    if not os.path.isfile(os.path.join(BRIEFS, a.brief)):
+    brief_path = os.path.join(BRIEFS, a.brief)
+    if not os.path.isfile(brief_path):
         fail("brief %s does not exist in %s" % (a.brief, BRIEFS))
-    if not HEX_RE.match(a.base):
+    try:
+        with open(brief_path, "rb") as bf:
+            brief_head = bf.read(4096)
+    except OSError:
+        fail("brief %s cannot be read in %s" % (a.brief, BRIEFS))
+    if not brief_head.strip():
+        fail("brief %s is empty: a job without its task is never queued" % a.brief)
+    if not HEX_RE.fullmatch(a.base):
         fail("base must be 7-40 lowercase hex digits")
     if not re.fullmatch(r"[0-9]{1,4}", a.turns) or int(a.turns) < 1:
         fail("turns must be a positive integer (max 9999)")
@@ -397,18 +607,18 @@ def main():
             fail("--pkg is required (or --targets FILE)")
         if not pkg_ok(a.repo, a.pkg):
             fail("pkg must be a path under one of %s (no .., no trailing slash)" % PKG_ROOTS.replace("|", ", "))
-    if a.other != "-" and not HEX_RE.match(a.other):
+    if a.other != "-" and not HEX_RE.fullmatch(a.other):
         fail("other must be - or 7-40 lowercase hex digits")
-    if a.tags != "-" and not TAGS_RE.match(a.tags):
+    if a.tags != "-" and not TAGS_RE.fullmatch(a.tags):
         fail("tags must be - or comma-separated build tags")
     files = "-"
     if a.files:
         for f in a.files:
             for part in f.split(","):
-                if not FILE_RE.match(part) or not safe_path(part):
+                if not FILE_RE.fullmatch(part) or not safe_path(part):
                     fail("bad file path: %r" % part)
         files = ",".join(p for f in a.files for p in f.split(",") if p)
-    if a.regex != "-" and (not RE_RE.match(a.regex) or len(a.regex) > 200):
+    if a.regex != "-" and (not RE_RE.fullmatch(a.regex) or len(a.regex) > 200):
         fail("re has characters outside [A-Za-z0-9_^$|()./*+?-]")
 
     # kind-specific rules
@@ -436,7 +646,10 @@ def main():
         fan_out(a, files)
         return
 
-    where = job_where(a.id, ("pending", "running"))
+    try:
+        where = job_where(a.id, ("pending", "running"))
+    except Refuse as e:
+        fail(str(e))
     if where:
         fail("a job with id %s is already in %s" % (a.id, where))
 
@@ -450,12 +663,16 @@ def main():
         fields.append(a.repo)  # 11th field only for another repository; default-repository lines stay ten fields
     line = " ".join(fields) + "\n"
     final = os.path.join(ROOT, "pending", name)
-    tmp = os.path.join(ROOT, "pending", "." + name + ".tmp")  # not *.job, so the runner never sees it half-written
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(line)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, final)
+    tmp = os.path.join(ROOT, "pending", ".%s.%s.tmp" % (name, rnd()))  # not *.job, so the runner never sees it half-written
+    try:
+        with excl_open(tmp) as f:
+            f.write(line.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, final)
+    except BaseException:
+        try_remove(tmp)
+        raise
     print(final)
 
 
