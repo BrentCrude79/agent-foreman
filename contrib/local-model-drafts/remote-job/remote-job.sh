@@ -587,9 +587,11 @@ fi
 [ -n "$lpatch" ] && [ -z "$applied" ] && note "its work is kept in $lpatch"
 
 # ---------- 8. the exit code, then the remote is cleaned (or its lock freed), then the log ----------
+rawrc=$rc
 if [ "$how" = done ]; then
-  [ -s "$TMP/console.txt" ] || how=nolog
-  rawrc=$rc
+  # No log after a good collect: retry later (8). A failed collect is a warning (3), not a retry: a remote that
+  # keeps failing it would otherwise be retried forever.
+  [ -s "$TMP/console.txt" ] || [ $collected = 0 ] || how=nolog
   case $rc in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) rc=$((10#$rc)) ;; *) rc=999 ;; esac
   if [ "$rc" -gt 255 ]; then note "the job's exit code $(plain "$rawrc" | cut -c1-40) is out of range; taken as 1"; rc=1; fi
   case $rc in
