@@ -79,6 +79,7 @@ def skip_re():
     return re.compile(skip_pattern(), re.I)
 NOISE = re.compile(r"post-quantum|store now|upgraded|CLIXML|<Objs|</Objs>")
 RUNNER_FAIL = 97  # grade-go.ps1 refused or failed
+HELD = 4          # the shared job.lock is held: retry later, never a test failure
 SSH_FAIL = 255    # ssh could not connect
 TIMEOUT = 124     # the ssh client was killed after the timeout
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
@@ -89,6 +90,10 @@ SETUP_FAIL = re.compile(r"\[setup failed\]|no required module provides|missing g
 
 class HostDown(Exception):
     """The remote host, ssh, scp or the runner failed; the tests themselves were not judged."""
+
+
+class Held(Exception):
+    """The shared job.lock is held by another run (exit HELD); retry later, never a test failure."""
 
 
 def label_for(job):
@@ -114,30 +119,43 @@ def runner_text():
 # encodes to about 12,000. So the encoded command is this fixed launcher, and the runner text and its
 # parameters come on stdin, NUL-separated. Still inline: no .ps1 file, no execution-policy bypass.
 BOOT = ("$t=[Console]::In.ReadToEnd();$p=$t.Split([char]0);"
-        "& ([scriptblock]::Create($p[0])) -Mode $p[1] -Label $p[2] -Nonce $p[3] -ArgsB64 $p[4] -FlipB64 $p[5];"
-        " exit $LASTEXITCODE")
+        "& ([scriptblock]::Create($p[0])) -Mode $p[1] -Label $p[2] -Nonce $p[3] -ArgsB64 $p[4] -FlipB64 $p[5]"
+        " -LockWait $p[6]; exit $LASTEXITCODE")
 BOOT_CMD = "powershell -NoProfile -NonInteractive -EncodedCommand " + \
     base64.b64encode(BOOT.encode("utf-16-le")).decode("ascii")
 
 
-def payload(mode, label, nonce, args=None, flip=None):
-    """stdin for BOOT: the runner, then its parameters (args and flip as base64 JSON), NUL-separated."""
+def payload(mode, label, nonce, args=None, flip=None, lock_wait=None):
+    """stdin for BOOT: the runner, then its parameters (args and flip as base64 JSON, then the lock wait),
+    NUL-separated. The wait comes from DRAFTS_REMOTE_LOCK_WAIT unless given; grade-go.ps1's Get-LockWait
+    falls back to 0 for anything else."""
     if mode not in ("prep", "go", "clean") or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", label) \
             or not re.fullmatch(r"[0-9a-f]{16,64}", nonce):
         raise ValueError("bad mode, label or nonce")
+    if lock_wait is None:
+        lock_wait = _conf("DRAFTS_REMOTE_LOCK_WAIT") or "0"
     return "\0".join([runner_text(), mode, label, nonce,
                       _b64(json.dumps(args)) if args is not None else "",
-                      _b64(json.dumps(flip)) if flip is not None else ""])
+                      _b64(json.dumps(flip)) if flip is not None else "",
+                      str(lock_wait)])
+
+
+def lock_wait_seconds():
+    """DRAFTS_REMOTE_LOCK_WAIT as the runner reads it (Get-LockWait): 0 for anything but a whole number 0-14400."""
+    raw = _conf("DRAFTS_REMOTE_LOCK_WAIT") or "0"
+    return int(raw) if re.fullmatch(r"[0-9]{1,9}", raw) and int(raw) <= 14400 else 0
 
 
 def ps(mode, label, args=None, flip=None, timeout=900):
     if not HOST:
         raise HostDown("no remote test host configured")
     nonce = secrets.token_hex(16)
+    if mode == "go":  # waiting for the lock is not go's time: without this a long wait reads as a go timeout
+        timeout += lock_wait_seconds()
     cmd = ["ssh", "-q"] + SSH_OPTS + [HOST, BOOT_CMD]
     try:
-        r = subprocess.run(cmd, input=payload(mode, label, nonce, args, flip), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+        r = subprocess.run(cmd, input=payload(mode, label, nonce, args, flip), capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return TIMEOUT, "remote-grade: ssh timeout after %d s" % timeout
     return parse(r.returncode, r.stdout, r.stderr, nonce)
@@ -220,6 +238,8 @@ class Remote:
 
     @staticmethod
     def _ok(rc, out):
+        if rc == HELD:
+            raise Held(out.strip()[-160:] or "exit %d" % rc)
         if rc in (SSH_FAIL, RUNNER_FAIL, TIMEOUT):
             raise HostDown(out.strip()[-160:] or "exit %d" % rc)
         return rc, out
@@ -272,6 +292,8 @@ def fixtest(wt, job, pkg, run_re, rd):
     try:
         for code, ext, _ in FIX_STEPS:
             rc, out = remote.go(args[ext], timeout=1500)
+            if rc == HELD:
+                raise Held(out.strip()[-160:] or "job-lock held")
             if rc != 0 and SETUP_FAIL.search(out):
                 raise HostDown("go setup failed on the remote host: " + out.strip().splitlines()[-1][:120])
             with open(os.path.join(rd, "%s.%s" % (job, ext)), "w", encoding="utf-8", newline="\n") as f:
@@ -290,6 +312,9 @@ def main(argv):
     wt, job, pkg, run_re, rd = argv[1:]
     try:
         code = fixtest(wt, job, pkg, run_re, rd)
+    except Held as e:  # the shared job.lock is held: retry later, never a test failure
+        print("held: remote host busy: %s" % " ".join(str(e).split())[:200])
+        return HELD
     except Exception as e:  # HostDown or anything else: the caller checks locally
         print("HOSTDOWN %s: %s" % (type(e).__name__, " ".join(str(e).split())[:200]))
         return 3

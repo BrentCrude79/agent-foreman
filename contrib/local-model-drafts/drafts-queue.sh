@@ -418,7 +418,10 @@ finalize_grader() {
   if [ "$v" = ACCEPT ]; then mv "$GFILE" "$QROOT/done/$name"; else mv "$GFILE" "$QROOT/held/$name"; fi
   rm -f "$QROOT/running/$name.agent"
   # An accepted cover/testgap test is copied out of its worktree by `combine`, so that worktree stays until then.
-  if [ "$v" != ACCEPT ] || [ "$GKIND" = fixtest ]; then fq_cleanup_wt "$GID"; fi
+  # HELD = the remote host stayed busy, so nothing was graded: the finished work stays in its worktree too.
+  if [ "$v" = HELD ]; then
+    fq_log "$GID: not graded, the remote host was busy; its work is kept in $(fq_wt_path "$GID")"
+  elif [ "$v" != ACCEPT ] || [ "$GKIND" = fixtest ]; then fq_cleanup_wt "$GID"; fi
   fq_log "result $GID $GKIND $GPKG $v"
   GPID=""
 }
@@ -566,7 +569,7 @@ run_one() {  # $1 = file name (already parsed: J_*)
       gate_check
       if [ "${GATE_GAME:-0}" = 1 ]; then defer_for_game "$f" "$id" "grading"; return; fi
       local W; W=$(fq_wt_path "$id")
-      ( fq_grade_cmd "$kind" "$id" "$pkg" "$files" "$re" "$(cover_json_for "$id")" "$W" "$RD" ) > "$RD/$id.gradelog" 2>&1 &
+      ( fq_grade_wait "$kind" "$id" "$pkg" "$files" "$re" "$(cover_json_for "$id")" "$W" "$RD" ) > "$RD/$id.gradelog" 2>&1 &
       GPID=$!; GID=$id; GKIND=$kind; GRD=$RD; GFILE=$QROOT/running/$f; GPKG=$pkg; GBASE=$base
       fq_lowprio "$GPID"
       ;;
@@ -946,6 +949,8 @@ cmd_run() {
   if [ -n "$TOPUP_PID" ] && kill -0 "$TOPUP_PID" 2>/dev/null; then
     fq_log "waiting for the running top-up sweep to finish before stopping"; wait "$TOPUP_PID" 2>/dev/null
   fi
+  # A grade that only waits for a busy remote host stops waiting; one that is running finishes.
+  [ -n "$GPID" ] && : > "$GRD/$GID.nowait"
   finalize_grader
   fq_log "runner stopped"
 }

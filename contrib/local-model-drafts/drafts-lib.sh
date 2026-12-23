@@ -261,7 +261,7 @@ fq_grade_fixtest() {
   fi
   # After the static checks above (all local), the go steps run on the remote test host through the grader's remote
   # runner (remote_grade.py fixtest; same files) when DRAFTS_REMOTE_HOST is set. Exit 0/10/11/12 is the remote
-  # result; anything else (host down, a setup failure, a pattern PowerShell would change, a crash) runs the same
+  # result, 4 means the lock is held (retry later); anything else (host down, a setup failure, a pattern PowerShell would change, a crash) runs the same
   # steps locally below. DRAFTS_GRADE_HOST=local forces local grading.
   local host=local arc=0
   if [ ${#reasons[@]} -eq 0 ] && [ -n "${DRAFTS_REMOTE_HOST:-}" ] && [ "${DRAFTS_GRADE_HOST:-remote}" != local ]; then
@@ -271,8 +271,15 @@ fq_grade_fixtest() {
       10) host=remote; reasons+=("vet") ;;
       11) host=remote; reasons+=("the named test does not pass over 3 runs") ;;
       12) host=remote; reasons+=("the package's tests fail") ;;
+      4) host=held ;;  # the shared job.lock is held: retry later, not a local run, not a failure
       *) host="local (remote exit $arc: $(tail -1 "$RD/$id.remotehost" | tr -cd 'A-Za-z0-9 ._:()/=-' | cut -c1-120))" ;;
     esac
+  fi
+  if [ "$host" = held ]; then
+    printf '{"job": "%s", "pkg": "%s", "verdict": "HELD", "reasons": "held: remote host busy", "kind": "fixtest", "host": "held"}\n' \
+      "$id" "$pkg" > "$RD/$id.fixgrade.json"
+    echo "GRADE $id HELD remote host busy"
+    return 4
   fi
   if [ "$host" != remote ]; then
     if [ ${#reasons[@]} -eq 0 ]; then gatedgo -C "$MD" vet "$PP" > "$RD/$id.vet" 2>&1 || reasons+=("vet"); fi
@@ -290,11 +297,34 @@ fq_grade_fixtest() {
   [ "$verdict" = ACCEPT ]
 }
 
-# Verdict after grading: prints ACCEPT or HOLD. args: kind id RD
+# Verdict after grading: prints ACCEPT, HOLD, or HELD (not graded: the remote host was busy). args: kind id RD
 fq_verdict() {
   local kind=$1 id=$2 RD=$3 f
   case $kind in fixtest) f=$RD/$id.fixgrade.json ;; *) f=$RD/$id.grade.json ;; esac
-  if [ -f "$f" ] && grep -q '"verdict": *"ACCEPT"' "$f"; then echo ACCEPT; else echo HOLD; fi
+  if [ -f "$f" ] && grep -q '"verdict": *"ACCEPT"' "$f"; then echo ACCEPT
+  elif [ -f "$f" ] && grep -q '"verdict": *"HELD"' "$f"; then echo HELD
+  else echo HOLD; fi
+}
+
+# fq_grade_cmd, tried again while the remote host is busy (HELD): DRAFTS_HELD_TRIES tries (default 6),
+# DRAFTS_HELD_WAIT seconds apart (default 300). A <id>.nowait file in the run folder ends the waiting (the runner
+# is stopping); a grade that is running is never cut off. Same args as fq_grade_cmd.
+fq_grade_wait() {
+  local tries=${DRAFTS_HELD_TRIES:-6} pause=${DRAFTS_HELD_WAIT:-300} n=1 s rc
+  case $tries in ''|*[!0-9]*) tries=6 ;; esac
+  case $pause in ''|*[!0-9]*) pause=300 ;; esac
+  rm -f "$8/$2.nowait"
+  while :; do
+    rm -f "$8/$2.grade.json" "$8/$2.fixgrade.json"  # an earlier try's verdict must not stand for this one
+    rc=0; fq_grade_cmd "$@" || rc=$?
+    [ "$(fq_verdict "$1" "$2" "$8")" = HELD ] || return "$rc"
+    [ "$n" -lt "$tries" ] || return 4
+    n=$((n + 1)); s=0
+    while [ "$s" -lt "$pause" ]; do
+      [ -f "$8/$2.nowait" ] && return 4
+      sleep 1; s=$((s + 1))
+    done
+  done
 }
 
 # One parse of a file (parse only, never runs it). $1 = file, $2 = 1 for an ES module on stdin, 0 for a classic
