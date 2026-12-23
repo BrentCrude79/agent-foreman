@@ -1,23 +1,42 @@
 r"""Checks a patch that came back from the remote machine before it is applied here.
 
-usage: patch_check.py PATCH     prints "ok" (exit 0) or "refused: <reason>" (exit 1); 2 = unreadable or wrong use
+usage: patch_check.py --base-tree FILE PATCH
+  FILE is the output of `git ls-tree -r -z <base>` (the base the patch is applied to; required).
+  Prints "ok" (exit 0) or "refused: <reason>" (exit 1); 2 = unreadable input or wrong use (also a refusal).
 
 The patch is read as bytes and treated as untrusted. Only the output of `git diff --cached --binary` is accepted,
 parsed strictly from the first line to the last: every line must be a header this checker knows, a counted hunk
 line, or a line of a binary block. Anything else is refused, so no header can hide where `git apply` would read it
 and this checker would not. Refused:
 - a mode or index line with mode 120000 (symbolic link) or 160000 (gitlink), or any mode but 100644 and 100755;
+- any old or new name, or any parent folder of one, that is a symbolic link or gitlink in the base (git apply takes
+  the mode of the existing entry when the patch names none, so a rename, copy or edit of a link stays a link);
 - a path (diff --git, ---, +++, rename from/to, copy from/to; C-style quoted names decoded) that is absolute, has a
   drive letter, a backslash, a colon (NTFS stream), a control byte, an empty, "." or ".." part, a part equal to
   .git in any letter case (also with trailing dots or spaces, Unicode characters that some file systems ignore, or
-  the short name git~1), or that is not UTF-8;
+  the short name git~1), a part ending in a dot or a space, a part with "~" and a digit (a Windows short name), a
+  Windows device name (CON PRN AUX NUL COM1-9 LPT1-9 CONIN$ CONOUT$ CLOCK$, any case, any extension), a path
+  over 400 bytes, or that is not UTF-8;
+- two target names that are equal after Unicode NFC and case folding, and a new name that equals a path (or
+  folder) of the base only after folding;
 - names that do not agree between the diff --git line and the ---, +++, rename and copy lines;
+- contradictions git would refuse: new and deleted mode together, a rename or copy that is also new or deleted, a
+  repeated header, a similarity over 100%, a lone old or new mode line, a file patch with nothing in it, a binary
+  patch without a full index line, an empty patch;
+- over 5000 file patches, over 200 MB of declared binary output;
 - a line it cannot parse, a hunk with too few or too many lines, a patch not ending in a newline, over 20 MB.
 """
 import re
 import sys
+import unicodedata
 
 LIMIT = 20 * 1024 * 1024
+MAX_FILES = 5000
+MAX_PATH = 400
+MAX_BINARY = 200 * 1024 * 1024
+DEVICES = set(["con", "prn", "aux", "nul", "conin$", "conout$", "clock$"] +
+              ["com%d" % d for d in range(1, 10)] + ["lpt%d" % d for d in range(1, 10)] +
+              ["com" + chr(c) for c in (0xB9, 0xB2, 0xB3)] + ["lpt" + chr(c) for c in (0xB9, 0xB2, 0xB3)])
 NL = 10
 BS = 92  # backslash
 DQ = 34  # double quote
@@ -33,7 +52,9 @@ C_ESC = {ord("a"): 7, ord("b"): 8, ord("t"): 9, ord("n"): 10, ord("v"): 11, ord(
 RE_HUNK = re.compile(rb"@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@(?: .*)?")
 RE_INDEX = re.compile(rb"index ([0-9a-f]{7,64})\.\.([0-9a-f]{7,64})(?: ([0-9]{6}))?")
 RE_MODE = re.compile(rb"(old mode|new mode|deleted file mode|new file mode) ([0-9]{6})")
-RE_SIM = re.compile(rb"(similarity|dissimilarity) index \d{1,3}%")
+RE_SIM = re.compile(rb"(similarity|dissimilarity) index (\d{1,3})%")
+RE_FULL = re.compile(rb"[0-9a-f]{40}|[0-9a-f]{64}")
+RE_TREE = re.compile(rb"([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40}|[0-9a-f]{64})\t(.+)", re.S)
 RE_BIN = re.compile(rb"(literal|delta) (\d{1,10})")
 
 
@@ -85,6 +106,8 @@ def check_path(p):
     """None when the path (without its a/ or b/ prefix) is safe, else the reason."""
     if not p:
         return "an empty path"
+    if len(p) > MAX_PATH:
+        return "a path over %d bytes" % MAX_PATH
     if any(c < 32 or c == 127 for c in p):
         return "a control byte in a path"
     if p[:1] == b"/":
@@ -113,7 +136,67 @@ def check_path(p):
             return "a .git part in a path"
         if re.fullmatch(r"git~[0-9]+", low):
             return "a git~1 (short .git) part in a path"
+        if part[-1] in ". ":
+            return "a part ending in a dot or a space in a path"
+        if re.search(r"~[0-9]", part):
+            return "a ~ and a digit (a Windows short name) in a path"
+        if bare.split(".")[0].rstrip(" ").lower() in DEVICES:
+            return "a Windows device name in a path"
     return None
+
+
+def fold(p):
+    """The name as a case-insensitive, normalising file system may see it (p is checked UTF-8)."""
+    return unicodedata.normalize("NFC", p.decode("utf-8")).casefold()
+
+
+def parents(p):
+    """p and every parent folder of it: b"a/b/c" -> [b"a", b"a/b", b"a/b/c"]."""
+    parts = p.split(b"/")
+    return [b"/".join(parts[:k]) for k in range(1, len(parts) + 1)]
+
+
+def read_base_tree(data):
+    """`git ls-tree -r -z` output -> {path: mode}. Raises Refused when it does not parse."""
+    out = {}
+    if not data:
+        return out
+    if data[-1:] != b"\0":
+        raise Refused("the base tree list does not end with a NUL")
+    for ent in data[:-1].split(b"\0"):
+        m = RE_TREE.fullmatch(ent)
+        if not m or m.group(4) in out:
+            raise Refused("the base tree list does not parse")
+        out[m.group(4)] = m.group(1)
+    return out
+
+
+class Base(object):
+    """The base tree: its modes, and every path and folder of it after folding."""
+
+    def __init__(self, modes):
+        self.modes = modes
+        self.folded = {}
+        for p in modes:
+            for q in parents(p):
+                try:
+                    self.folded.setdefault(fold(q), set()).add(q)
+                except UnicodeDecodeError:
+                    pass
+
+    def check_link(self, p):
+        for q in parents(p):
+            if self.modes.get(q) in MODES_LINK:
+                return "a name in or at a link or gitlink of the base (%s)" % q.decode("utf-8", "replace")
+        return None
+
+    def check_new(self, p):
+        """A new name: none of its folders or itself may equal a base path only after folding."""
+        for q in parents(p):
+            seen = self.folded.get(fold(q))
+            if seen and q not in seen:
+                return "a new name that equals a path of the base only after case folding"
+        return None
 
 
 def git_line_names(rest):
@@ -174,14 +257,25 @@ def b85_line_ok(line):
     return all(x in B85 for x in body)
 
 
-def check_bytes(data, limit=LIMIT):
-    """Raises Refused with the reason; returns the number of file patches."""
+class Run(object):
+    """What one patch has used so far: targets, binary bytes."""
+
+    def __init__(self, base):
+        self.base = base
+        self.targets = {}
+        self.binary = 0
+
+
+def check_bytes(data, limit=LIMIT, base=None):
+    """Raises Refused with the reason; returns the number of file patches. base: {path: mode} of the base tree
+    (read_base_tree); None is an empty base."""
     if len(data) > limit:
         raise Refused("the patch is over %d bytes" % limit)
     if not data:
-        return 0
+        raise Refused("an empty patch")
     if data[-1] != NL:
         raise Refused("the patch does not end with a newline")
+    run = Run(Base(base or {}))
     lines = data[:-1].split(bytes([NL]))
     i = 0
     files = 0
@@ -191,12 +285,32 @@ def check_bytes(data, limit=LIMIT):
         if not line.startswith(b"diff --git "):
             raise Refused("line %d is not a diff --git header" % (i + 1))
         files += 1
-        i = check_file(lines, i)
+        if files > MAX_FILES:
+            raise Refused("over %d file patches" % MAX_FILES)
+        i = check_file(lines, i, run)
     return files
 
 
-def check_file(lines, i):
+def check_names(run, a, b, is_new, is_del, start):
+    """The picked old name a and new name b of one file patch, against the base and the other targets."""
+    for p in (a, b):
+        r = run.base.check_link(p)
+        if r:
+            raise Refused("%s (line %d)" % (r, start))
+    if a != b or is_new:
+        r = run.base.check_new(b)
+        if r:
+            raise Refused("%s (line %d)" % (r, start))
+    t = fold(b)
+    if t in run.targets:
+        raise Refused("two target names that are equal after case folding (line %d)" % start)
+    run.targets[t] = 1
+
+
+def check_file(lines, i, run=None):
     """One file patch starting at lines[i] (its diff --git line). Returns the index of the next line."""
+    if run is None:
+        run = Run(Base({}))
     start = i + 1
     cands = git_line_names(lines[i][len(b"diff --git "):])
     for a, b in cands:
@@ -234,9 +348,17 @@ def check_file(lines, i):
             if b"index" in seen:
                 raise Refused("a repeated header at line %d" % (i + 1))
             seen[b"index"] = 1
+            if RE_FULL.fullmatch(m.group(1)) and RE_FULL.fullmatch(m.group(2)):
+                seen[b"full index"] = 1
             i += 1
             continue
-        if RE_SIM.fullmatch(line):
+        m = RE_SIM.fullmatch(line)
+        if m:
+            if b"similarity" in seen:
+                raise Refused("a repeated similarity header at line %d" % (i + 1))
+            seen[b"similarity"] = 1
+            if int(m.group(2)) > 100:
+                raise Refused("a similarity over 100%% at line %d" % (i + 1))
             i += 1
             continue
         hit = False
@@ -260,6 +382,14 @@ def check_file(lines, i):
     if (old is None) != (new is None) or (b"rename from " in names and b"copy to " in names) or \
             (b"copy from " in names and b"rename to " in names):
         raise Refused("incomplete rename or copy headers before line %d" % (i + 1))
+    if is_new and is_del:
+        raise Refused("new and deleted file mode together before line %d" % (i + 1))
+    if old is not None and (is_new or is_del):
+        raise Refused("a rename or copy that is also a new or deleted file before line %d" % (i + 1))
+    if (b"old mode" in seen) != (b"new mode" in seen):
+        raise Refused("a lone old or new mode line before line %d" % (i + 1))
+    if (b"old mode" in seen) and (is_new or is_del):
+        raise Refused("a mode change on a new or deleted file before line %d" % (i + 1))
     minus = plus = None
     has_sides = False
     if i < total and lines[i].startswith(b"--- "):
@@ -293,6 +423,7 @@ def check_file(lines, i):
         pick.append((a, b))
     if len(pick) != 1:
         raise Refused("names that do not agree (or an ambiguous diff --git line) at line %d" % (i + 1))
+    check_names(run, pick[0][0], pick[0][1], is_new, is_del, start)
     if has_sides:
         i += 2
         if i >= total or not lines[i].startswith(b"@@ "):
@@ -301,13 +432,17 @@ def check_file(lines, i):
             i = check_hunk(lines, i)
         return i
     if i < total and lines[i] == b"GIT binary patch":
+        if b"full index" not in seen:
+            raise Refused("a binary patch without a full index line at line %d" % (i + 1))
         i += 1
-        i = check_binary_block(lines, i)
+        i = check_binary_block(lines, i, run)
         if i < total and RE_BIN.fullmatch(lines[i]):
-            i = check_binary_block(lines, i)
+            i = check_binary_block(lines, i, run)
         return i
     if i < total and not lines[i].startswith(b"diff --git "):
         raise Refused("line %d is not a header this checker knows" % (i + 1))
+    if not (is_new or is_del or old is not None or b"old mode" in seen):
+        raise Refused("a file patch with nothing in it at line %d" % start)
     return i
 
 
@@ -350,10 +485,15 @@ def check_hunk(lines, i):
     return i
 
 
-def check_binary_block(lines, i):
+def check_binary_block(lines, i, run=None):
     total = len(lines)
-    if i >= total or not RE_BIN.fullmatch(lines[i]):
+    m = RE_BIN.fullmatch(lines[i]) if i < total else None
+    if not m:
         raise Refused("a binary patch without a literal or delta line at line %d" % (i + 1))
+    if run is not None:
+        run.binary += int(m.group(2))
+        if run.binary > MAX_BINARY:
+            raise Refused("over %d bytes of declared binary output at line %d" % (MAX_BINARY, i + 1))
     i += 1
     data = 0
     while i < total and lines[i] != b"":
@@ -367,17 +507,26 @@ def check_binary_block(lines, i):
 
 
 def main(argv):
-    if len(argv) != 2:
-        print("usage: patch_check.py PATCH")
+    if len(argv) != 4 or argv[1] != "--base-tree":
+        print("usage: patch_check.py --base-tree FILE PATCH")
         return 2
     try:
-        with open(argv[1], "rb") as f:
+        with open(argv[2], "rb") as f:
+            base = read_base_tree(f.read())
+    except OSError as e:
+        print("refused: the base tree list cannot be read (%s)" % e.__class__.__name__)
+        return 2
+    except Refused as e:
+        print("refused: %s" % e)
+        return 2
+    try:
+        with open(argv[3], "rb") as f:
             data = f.read(LIMIT + 1)
     except OSError as e:
         print("refused: the patch cannot be read (%s)" % e.__class__.__name__)
         return 2
     try:
-        n = check_bytes(data)
+        n = check_bytes(data, base=base)
     except Refused as e:
         print("refused: %s" % e)
         return 1

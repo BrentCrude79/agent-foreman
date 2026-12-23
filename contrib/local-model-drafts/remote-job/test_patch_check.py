@@ -1,7 +1,10 @@
 """Tests for patch_check.py (python3 -m unittest test_patch_check, from this folder; Python 3.9 or later).
 
-Patches are built from lists of lines joined with a newline byte, so no test text needs escape sequences."""
+Patches are built from lists of lines joined with a newline byte, so no test text needs escape sequences. The
+GitApply class makes real patches with git in a scratch repository, checks them against the real base tree
+(`git ls-tree -r -z`) and applies the accepted ones with `git apply --index --binary`."""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,9 +16,12 @@ import patch_check  # noqa: E402
 NL = bytes([10])
 CR = bytes([13])
 TAB = bytes([9])
+NUL = bytes([0])
 BSL = bytes([92])
 DQ = bytes([34])
 H1 = b"index 1111111..2222222 100644"
+FULL = "index " + "0" * 40 + ".." + "5" * 40
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def P(*lines):
@@ -35,32 +41,53 @@ def add(path="pkg/new.go", body=("package a",)):
              "--- /dev/null", "+++ b/%s" % path, "@@ -0,0 +1,%d @@" % len(body), *["+" + b for b in body])
 
 
+def rename(a, b):
+    return P("diff --git a/%s b/%s" % (a, b), "similarity index 100%", "rename from " + a, "rename to " + b)
+
+
+def copy(a, b):
+    return P("diff --git a/%s b/%s" % (a, b), "similarity index 100%", "copy from " + a, "copy to " + b)
+
+
 def git_line(path):
     """diff --git line with the same path on both sides (bytes path)."""
     return b"diff --git a/" + path + b" b/" + path
 
 
-def refused(data):
+def tree(*entries):
+    """A base tree list as `git ls-tree -r -z` prints it: (mode, path) pairs."""
+    out = b""
+    for mode, path in entries:
+        kind = {"160000": "commit"}.get(mode, "blob")
+        out += ("%s %s %s" % (mode, kind, "a" * 40)).encode() + TAB + path.encode("utf-8") + NUL
+    return out
+
+
+LINKS = tree(("100644", "pkg/a.go"), ("120000", "link"), ("120000", "ld"), ("160000", "sub"),
+             ("100644", "README.md"), ("100644", "Docs/guide.md"))
+
+
+def refused(data, base=b""):
     try:
-        patch_check.check_bytes(data)
+        patch_check.check_bytes(data, base=patch_check.read_base_tree(base))
     except patch_check.Refused as e:
         return str(e)
     return None
 
 
 class Accepted(unittest.TestCase):
-    def ok(self, data):
-        r = refused(data)
+    def ok(self, data, base=b""):
+        r = refused(data, base)
         self.assertIsNone(r, r)
-
-    def test_empty(self):
-        self.ok(b"")
 
     def test_edit(self):
         self.ok(edit())
 
     def test_add(self):
         self.ok(add())
+
+    def test_empty_new_file(self):
+        self.ok(P("diff --git a/e.txt b/e.txt", "new file mode 100644", "index 0000000..e69de29"))
 
     def test_delete(self):
         self.ok(P("diff --git a/pkg/old.go b/pkg/old.go", "deleted file mode 100644", "index 4444444..0000000",
@@ -70,13 +97,21 @@ class Accepted(unittest.TestCase):
         self.ok(P("diff --git a/pkg/x.go b/pkg/y.go", "similarity index 90%", "rename from pkg/x.go",
                   "rename to pkg/y.go", H1, "--- a/pkg/x.go", "+++ b/pkg/y.go", "@@ -1 +1 @@", "-a", "+b"))
 
-    def test_pure_rename_and_mode_change(self):
-        self.ok(P("diff --git a/x.sh b/y.sh", "similarity index 100%", "rename from x.sh", "rename to y.sh",
-                  "diff --git a/run.sh b/run.sh", "old mode 100644", "new mode 100755"))
+    def test_pure_rename_and_mode_change_of_regular_files(self):
+        base = tree(("100644", "x.sh"), ("100644", "run.sh"))
+        self.ok(rename("x.sh", "y.sh") + P("diff --git a/run.sh b/run.sh", "old mode 100644", "new mode 100755"),
+                base)
+
+    def test_copy_of_a_regular_file(self):
+        self.ok(copy("pkg/a.go", "pkg/b.go"), LINKS)
+
+    def test_edit_next_to_links(self):
+        self.ok(edit(), LINKS)
+        self.ok(add("linked.txt"), LINKS)        # a name that starts like "link" is not inside it
+        self.ok(add("Docs/new.md"), LINKS)       # the same folder, the same letter case
 
     def test_binary(self):
-        self.ok(P("diff --git a/img/a.bin b/img/a.bin", "new file mode 100644",
-                  "index 0000000000000000000000000000000000000000..5555555555555555555555555555555555555555",
+        self.ok(P("diff --git a/img/a.bin b/img/a.bin", "new file mode 100644", FULL,
                   "GIT binary patch", "literal 0", "HcmV?d00001", "", "literal 0", "HcmV?d00001", ""))
 
     def test_two_files_and_no_newline_marker(self):
@@ -89,7 +124,6 @@ class Accepted(unittest.TestCase):
         data = P("diff --git a/doc.md b/doc.md", H1, "--- a/doc.md", "+++ b/doc.md",
                  "@@ -1,2 +1,%d @@" % (len(body) + 1), " top", "-gone", *["+" + b for b in body])
         self.ok(data)
-        # the same text as removed and as context lines
         data = P("diff --git a/doc.md b/doc.md", H1, "--- a/doc.md", "+++ b/doc.md", "@@ -1,2 +1,1 @@",
                  " diff --git a/.git/x b/.git/x", "-- a/.git/x")
         self.ok(data)
@@ -108,12 +142,24 @@ class Accepted(unittest.TestCase):
         q2 = DQ + b"b/caf" + BSL + b"303" + BSL + b"251.txt" + DQ
         self.ok(P(b"diff --git " + q + b" " + q2, H1, b"--- " + q, b"+++ " + q2, "@@ -1 +1 @@", "-a", "+b"))
 
+    def test_names_that_only_look_special(self):
+        for p in ("x.git", ".gitignore", "console.go", "nul2.txt", "com10", "auxiliary.c", "a~b", "v1.2/x"):
+            self.ok(add(p))
+
+    def test_limits_at_the_edge(self):
+        self.ok(add("d/" + "x" * 398))                     # 400 bytes
+        many = b"".join(add("f%d.txt" % k) for k in range(patch_check.MAX_FILES))
+        self.ok(many)
+
 
 class Refusals(unittest.TestCase):
-    def no(self, data, word):
-        r = refused(data)
+    def no(self, data, word, base=b""):
+        r = refused(data, base)
         self.assertIsNotNone(r, "accepted")
         self.assertIn(word, r)
+
+    def test_empty(self):
+        self.no(b"", "empty patch")
 
     def test_symlink_new_file(self):
         self.no(P("diff --git a/l b/l", "new file mode 120000", "index 0000000..1111111", "--- /dev/null",
@@ -125,10 +171,48 @@ class Refusals(unittest.TestCase):
 
     def test_mode_change_to_link(self):
         self.no(P("diff --git a/x b/x", "old mode 100644", "new mode 120000"), "120000")
+        self.no(P("diff --git a/x b/x", "old mode 120000", "new mode 100644"), "120000")
+        self.no(P("diff --git a/x b/x", "deleted file mode 160000", "index 1111111..0000000"), "160000")
 
     def test_odd_mode(self):
         self.no(P("diff --git a/x b/x", "old mode 100644", "new mode 100777"), "unexpected mode")
+        self.no(P("diff --git a/x b/x", "old mode 100644", "new mode 100664"), "unexpected mode")
 
+    # ---- the base tree (P1-1): a link or gitlink is never a name, or a folder of one, of the patch ----
+    def test_modeless_rename_of_a_link(self):
+        self.no(rename("link", "link2"), "link or gitlink of the base", LINKS)
+
+    def test_modeless_copy_of_a_link_and_a_gitlink(self):
+        self.no(copy("link", "l2"), "link or gitlink of the base", LINKS)
+        self.no(copy("sub", "sub2"), "link or gitlink of the base", LINKS)
+        self.no(rename("sub", "sub2"), "link or gitlink of the base", LINKS)
+
+    def test_edit_of_a_link_in_place(self):
+        self.no(P("diff --git a/link b/link", "--- a/link", "+++ b/link", "@@ -1 +1 @@", "-../x", "+/etc/shadow"),
+                "link or gitlink of the base", LINKS)
+
+    def test_copy_retargeting_a_link(self):
+        self.no(P("diff --git a/link b/l3", "similarity index 50%", "copy from link", "copy to l3", H1,
+                  "--- a/link", "+++ b/l3", "@@ -1 +1 @@", "-../x", "+/etc/shadow"), "link or gitlink", LINKS)
+
+    def test_a_file_under_a_linked_folder_or_gitlink(self):
+        self.no(add("ld/newfile"), "link or gitlink of the base", LINKS)
+        self.no(add("sub/x.go"), "link or gitlink of the base", LINKS)
+        self.no(rename("pkg/a.go", "ld/a.go"), "link or gitlink of the base", LINKS)
+
+    def test_delete_of_a_link(self):
+        self.no(P("diff --git a/link b/link", "deleted file mode 100644", "index 1111111..0000000",
+                  "--- a/link", "+++ /dev/null", "@@ -1 +0,0 @@", "-../x"), "link or gitlink", LINKS)
+
+    def test_base_tree_list_bad(self):
+        with self.assertRaises(patch_check.Refused):
+            patch_check.read_base_tree(b"100644 blob abc" + TAB + b"x" + NUL)
+        with self.assertRaises(patch_check.Refused):
+            patch_check.read_base_tree(tree(("100644", "x"))[:-1])
+        with self.assertRaises(patch_check.Refused):
+            patch_check.read_base_tree(tree(("100644", "x"), ("100644", "x")))
+
+    # ---- names ----
     def test_absolute(self):
         self.no(edit(path="/etc/x"), "absolute")
 
@@ -144,6 +228,7 @@ class Refusals(unittest.TestCase):
 
     def test_dot_git_any_case(self):
         self.no(edit(path="sub/.GiT/config"), ".git")
+        self.no(edit(path="sub/.git"), ".git")
 
     def test_dot_git_trailing_dot_or_space(self):
         self.no(edit(path=".git./config"), ".git")
@@ -151,6 +236,35 @@ class Refusals(unittest.TestCase):
 
     def test_short_name(self):
         self.no(edit(path="GIT~1/config"), "git~1")
+        self.no(edit(path="git~2/config"), "git~1")
+
+    def test_trailing_dot_or_space(self):
+        self.no(add("existing.txt."), "ending in a dot")
+        self.no(add("existing.txt "), "ending in a dot or a space")
+        self.no(add("dir./x"), "ending in a dot")
+
+    def test_windows_short_names(self):
+        self.no(add("LONGFI~1.TXT"), "short name")
+        self.no(add("LONGDI~1/x"), "short name")
+
+    def test_device_names(self):
+        for p in ("CON", "aux.txt", "nul", "com1", "lpt9.txt", "CONIN$", "conout$.txt", "clock$", "dir/Prn.tar.gz",
+                  "COM" + chr(0xB9)):
+            self.no(add(p), "device name")
+
+    def test_case_and_nfc_pairs(self):
+        self.no(add("Config.txt") + add("config.txt"), "folding")
+        nfc = "caf" + chr(0xE9) + ".txt"
+        nfd = "cafe" + chr(0x301) + ".txt"
+        self.no(add(nfc) + add(nfd), "folding")
+
+    def test_new_name_folds_onto_the_base(self):
+        self.no(add("readme.md"), "only after case folding", LINKS)
+        self.no(add("docs/other.md"), "only after case folding", LINKS)
+        self.no(rename("pkg/a.go", "PKG/a.go"), "only after case folding", LINKS)
+
+    def test_path_too_long(self):
+        self.no(add("d/" + "x" * 399), "over 400 bytes")
 
     def test_ntfs_stream(self):
         self.no(edit(path=".git::$INDEX_ALLOCATION/x"), "colon")
@@ -189,10 +303,50 @@ class Refusals(unittest.TestCase):
     def test_rename_names_disagree(self):
         self.no(P("diff --git a/x b/y", "rename from x", "rename to z"), "agree")
 
+    # ---- contradictions (P3-2) ----
+    def test_new_and_deleted(self):
+        self.no(P("diff --git a/x b/x", "new file mode 100644", "deleted file mode 100644"), "new and deleted")
+
+    def test_rename_that_is_new(self):
+        self.no(P("diff --git a/x b/y", "new file mode 100644", "rename from x", "rename to y"), "also a new")
+
+    def test_repeated_headers(self):
+        self.no(P("diff --git a/x b/y", "similarity index 90%", "similarity index 90%", "rename from x",
+                  "rename to y"), "repeated")
+        self.no(P("diff --git a/x b/x", "old mode 100644", "old mode 100644", "new mode 100755"), "repeated")
+        self.no(P("diff --git a/x b/x", H1, H1, "--- a/x", "+++ b/x", "@@ -1 +1 @@", "-a", "+b"), "repeated")
+
+    def test_similarity_over_100(self):
+        self.no(P("diff --git a/x b/y", "similarity index 999%", "rename from x", "rename to y"), "over 100")
+
+    def test_lone_mode_line(self):
+        self.no(P("diff --git a/x b/x", "old mode 100644"), "lone")
+        self.no(P("diff --git a/x b/x", "new mode 100755"), "lone")
+
+    def test_file_patch_with_nothing_in_it(self):
+        self.no(P("diff --git a/x b/x"), "nothing in it")
+        self.no(P("diff --git a/x b/x", H1), "nothing in it")
+
+    def test_the_same_file_twice(self):
+        self.no(edit() + edit(), "folding")
+
+    def test_binary_without_full_index(self):
+        self.no(P("diff --git a/x.bin b/x.bin", "new file mode 100644", "index 0000000..5555555",
+                  "GIT binary patch", "literal 0", "HcmV?d00001", ""), "full index")
+
+    def test_binary_size_cap(self):
+        n = patch_check.MAX_BINARY // 2 + 1
+        self.no(P("diff --git a/x.bin b/x.bin", "new file mode 100644", FULL, "GIT binary patch",
+                  "literal %d" % n, "HcmV?d00001", "", "literal %d" % n, "HcmV?d00001", ""), "binary output")
+
+    def test_too_many_files(self):
+        many = b"".join(add("f%d.txt" % k) for k in range(patch_check.MAX_FILES + 1))
+        self.no(many, "over 5000")
+
+    # ---- parsing ----
     def test_crlf_headers(self):
         data = P(b"diff --git a/w.txt b/w.txt" + CR, H1.decode() + chr(13), b"--- a/w.txt" + CR,
                  b"+++ b/w.txt" + CR, "@@ -1 +1 @@", "-a", "+b")
-        self.assertIsNotNone(refused(data))
         self.no(data, "control byte")
 
     def test_text_before_first_header(self):
@@ -222,7 +376,7 @@ class Refusals(unittest.TestCase):
         self.no(P("diff --git a/x.bin b/x.bin", H1, "Binary files a/x.bin and b/x.bin differ"), "knows")
 
     def test_bad_binary_data(self):
-        self.no(P("diff --git a/x.bin b/x.bin", H1, "GIT binary patch", "literal 3", "diff --git a/y b/y", ""),
+        self.no(P("diff --git a/x.bin b/x.bin", FULL, "GIT binary patch", "literal 3", "diff --git a/y b/y", ""),
                 "binary patch data")
 
     def test_unknown_header(self):
@@ -238,32 +392,116 @@ class Refusals(unittest.TestCase):
         except patch_check.Refused as e:
             r = str(e)
         self.assertIn("over", r or "")
+        self.assertEqual(patch_check.LIMIT, 20 * 1024 * 1024)
 
     def test_ambiguous_names(self):
-        # no split gives the same name twice and no rename line says which split is meant
         self.no(P("diff --git a/p b/q b/r", "old mode 100644", "new mode 100755"), "ambiguous")
-        # the same name twice ("x b/y" on both sides) is one clear split, as git reads it
         self.assertIsNone(refused(P("diff --git a/x b/y b/x b/y", "old mode 100644", "new mode 100755")))
 
 
+def run_cli(args):
+    r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "patch_check.py")] + args,
+                       capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
 class Cli(unittest.TestCase):
-    def run_cli(self, data):
+    def test_ok_and_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = os.path.join(d, "base.tree")
+            with open(t, "wb") as f:
+                f.write(LINKS)
+            p = os.path.join(d, "x.patch")
+            for data, want in ((edit(), 0), (edit(path=".git/config"), 1), (rename("link", "l2"), 1)):
+                with open(p, "wb") as f:
+                    f.write(data)
+                rc, out = run_cli(["--base-tree", t, p])
+                self.assertEqual(rc, want, out)
+                self.assertTrue(out.startswith("ok" if want == 0 else "refused: "), out)
+
+    def test_base_tree_required(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "x.patch")
             with open(p, "wb") as f:
-                f.write(data)
-            here = os.path.dirname(os.path.abspath(__file__))
-            r = subprocess.run([sys.executable, "-I", os.path.join(here, "patch_check.py"), p],
-                               capture_output=True, text=True)
-            return r.returncode, r.stdout
+                f.write(edit())
+            self.assertEqual(run_cli([p])[0], 2)
+            rc, out = run_cli(["--base-tree", os.path.join(d, "missing"), p])
+            self.assertEqual(rc, 2, out)
+            self.assertTrue(out.startswith("refused: "), out)
+            bad = os.path.join(d, "bad.tree")
+            with open(bad, "wb") as f:
+                f.write(b"not a tree list")
+            self.assertEqual(run_cli(["--base-tree", bad, p])[0], 2)
 
-    def test_ok_and_refused(self):
-        rc, out = self.run_cli(edit())
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(out.startswith("ok"))
-        rc, out = self.run_cli(edit(path=".git/config"))
-        self.assertEqual(rc, 1, out)
-        self.assertTrue(out.startswith("refused: "))
+
+@unittest.skipUnless(shutil.which("git"), "git is not on PATH")
+class GitApply(unittest.TestCase):
+    """Real patches from git, checked against the real base tree, applied with git apply."""
+
+    def git(self, *args, **kw):
+        cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "user.email=t@example.invalid",
+               "-c", "user.name=t", "-C", self.repo] + list(args)
+        return subprocess.run(cmd, capture_output=True, check=kw.get("check", True), input=kw.get("input"))
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.repo = os.path.join(self.tmp, "r")
+        os.makedirs(os.path.join(self.repo, "pkg"))
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        for name, text in (("pkg/a.go", "package a" + chr(10) + "old line" + chr(10)), ("b.txt", "one" + chr(10)),
+                           ("run.sh", "echo hi" + chr(10)), ("gone.txt", "bye" + chr(10))):
+            with open(os.path.join(self.repo, name), "w") as f:
+                f.write(text)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip().decode()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def patch_of_changes(self):
+        self.git("add", "-A")
+        d = self.git("diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--src-prefix=a/",
+                     "--dst-prefix=b/", "-M", "-C", self.base).stdout
+        self.git("reset", "-q", "--hard", self.base)
+        self.git("clean", "-fdq")
+        return d
+
+    def check_and_apply(self, patch):
+        t = self.git("ls-tree", "-r", "-z", self.base).stdout
+        patch_check.check_bytes(patch, base=patch_check.read_base_tree(t))
+        p = os.path.join(self.tmp, "x.patch")
+        with open(p, "wb") as f:
+            f.write(patch)
+        r = self.git("apply", "--index", "--binary", p, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_edit_add_delete_rename_mode_binary(self):
+        with open(os.path.join(self.repo, "pkg/a.go"), "w") as f:
+            f.write("package a" + chr(10) + "new line" + chr(10))
+        os.makedirs(os.path.join(self.repo, "pkg/new"))
+        with open(os.path.join(self.repo, "pkg/new/c.go"), "w") as f:
+            f.write("package new" + chr(10))
+        os.remove(os.path.join(self.repo, "gone.txt"))
+        os.rename(os.path.join(self.repo, "b.txt"), os.path.join(self.repo, "moved.txt"))
+        os.chmod(os.path.join(self.repo, "run.sh"), 0o755)
+        with open(os.path.join(self.repo, "img.bin"), "wb") as f:
+            f.write(bytes(range(256)) * 4)
+        patch = self.patch_of_changes()
+        self.check_and_apply(patch)
+        names = self.git("diff", "--cached", "--name-status", "-M").stdout.decode()
+        for want in ("pkg/new/c.go", "img.bin", "moved.txt", "gone.txt", "pkg/a.go"):
+            self.assertIn(want, names)
+
+    def test_a_symbolic_link_in_the_base_is_refused_by_the_tree(self):
+        blob = self.git("hash-object", "-w", "--stdin", input=b"pkg").stdout.strip().decode()
+        self.git("update-index", "--add", "--cacheinfo", "120000,%s,ln" % blob)
+        self.git("commit", "-qm", "link")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip().decode()
+        t = self.git("ls-tree", "-r", "-z", self.base).stdout
+        for data in (rename("ln", "ln2"), copy("ln", "ln3"), add("ln/x.go")):
+            with self.assertRaises(patch_check.Refused):
+                patch_check.check_bytes(data, base=patch_check.read_base_tree(t))
 
 
 if __name__ == "__main__":
