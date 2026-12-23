@@ -270,7 +270,10 @@ Nothing is ever pushed.
   there, and so is a call or a conversion between the literals of a `+` run where folding it could change the
   verdict: after a leading part that may be empty or one letter (`"" + f() + "x"` and `"C" + f() + "/x"` could make
   a root or a drive) or beside a path part made of dots only (`"." + f() + "./x"` could make `..`); elsewhere, as in
-  `"testdata/" + t.Name() + ".golden"`, such a call passes; a call that creates or writes takes only a path built
+  `"testdata/" + t.Name() + ".golden"`, such a call passes. This is a tripwire for a part that a literal begins and
+  the call completes, not a proof about the path: `f() + "" + g()` can still make `..`. Known false refusals: a
+  one-letter lead before a call (`"s" + strconv.Itoa(i) + ".txt"`), and a grouped operand, which reads as a call
+  (`"v" + (name) + ".x"`); use a longer literal or a name bound first. A call that creates or writes takes only a path built
   from `t.TempDir()` (directly or through a name), never one that starts with a literal or holds `..` in a literal;
   a file call used as a value (`f := os.WriteFile`, or the call's `(` on the next line) is refused. A call that
   transforms a literal (`filepath.Base("/etc/x")`, `strings.TrimPrefix("/etc/x", "/etc/")`) is judged by its first
@@ -351,8 +354,8 @@ argument, or a call that holds a literal, in a `+` run (`"C" + strings.Repeat(":
 (`var d http.Dir = "/"`, a `"/"` passed to an `http.Dir` parameter or field). The path rules catch careless paths,
 not a determined author; the sandbox is the boundary for that. A type alias or a type parameter that stands for
 `http.Dir` is not read as a file call. A testing flag that writes a file is refused only when its name is a literal
-or a `+` run of literals: a flag name built from data, or with a call or a conversion
-between its literals (`"test." + f() + "cpuprofile"`), is a known limit, and so is a ruled method name built that way
+or a `+` run of literals: a flag name built from data, or with a call between its literals
+(`"test." + f() + "cpuprofile"`), is a known limit, and so is a ruled method name built that way
 (`"Unsafe" + f() + "Pointer"`). Known limit: `net.Interface` is allowed
 as a value type, and a method
 call on a value (`net.Interface{Index: 1}.Addrs()`) is not a package selector, so the gate does not see it read a

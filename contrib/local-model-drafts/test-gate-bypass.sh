@@ -511,7 +511,7 @@ wt '_ = os.WriteFile(filepath.Join(t.TempDir(), "x"), nil, 0o644)
 	_ = os.WriteFile(t.TempDir()+"/z", nil, 0o644)
 	_, _ = os.ReadFile(filepath.Join("..", "testdata", "x"))'; expect "ok W paths built from t.TempDir(), directly or through a name" 0
 
-# ---- fix pass 1 (12-09): Sonnet's S1 review of v0.1.2 (P1-1, P2-1..P2-7, P3-5, P3-6) and Muse's (P1-1, P1-2, P2-1,
+# ---- fix pass 1 (12-09): Sonnet's S1 review of v0.1.2 (P1-1, P2-1..P2-7, P3-5, P3-6) and a second review's (P1-1, P1-2, P2-1,
 # P3-1, P3-2) with the owner's Q6 (a drive alone is refused only where a path is built). Each case below was a bypass
 # before this pass unless marked "ok" (still allowed) or "pin" (already refused; kept so it stays refused).
 tf() { fresh; printf 'package a\n\nimport (\n\t"flag"\n\t"os"\n\t"path/filepath"\n\t"reflect"\n\t"strconv"\n\t"strings"\n\t"testing"\n)\n\nvar _, _, _, _, _ = flag.Set, filepath.Base, reflect.ValueOf, strconv.Itoa, strings.TrimPrefix\n\nfunc TestX(t *testing.T) {\n\tdir := t.TempDir()\n\t_ = dir\n\t%s\n}\n' "$1" > "$W/internal/a/x_test.go"; }
@@ -531,11 +531,11 @@ tf 'b, _ := os.ReadFile(dir + "C:"); t.Log(len(b))'; expect "Q6 a drive alone la
 tf $'j := filepath.Join\n\t_, _ = os.ReadFile(j(dir, "x"))'; expect "pin Q6 a Join used as a value passes (a known limit, like a path held in a name)" 0
 uv '"Z:" + "\x00"'; expect "pin Q6 the storage-test shape stays refused (written form)" 3 "path or name"
 fresh; printf 'package a\n\nimport "strings"\n\nvar s string\nvar K, L, M = "d:" + s, strings.TrimPrefix(s, "k:"), "p:"\n' > "$W/internal/a/c.go"; expect "ok Q6 drive-like key prefixes outside a path" 0
-# P2-1 and Muse P2-1: a conversion (or a call with one argument: the gate cannot tell) between literals is folded
+# P2-1 and review 2 P2-1: a conversion (or a call with one argument: the gate cannot tell) between literals is folded
 tf 'b, _ := os.ReadFile("C" + string(":") + "/Windows/win.ini"); t.Log(len(b))'; expect "P2-1 a conversion between literals folds (drive)" 3 "path or name"
 tf 'b, _ := os.ReadFile("" + string("/") + "etc/passwd"); t.Log(len(b))'; expect "P2-1 an empty literal never leads" 3 "starts at a root or a drive"
 fresh; printf 'package a\n\nimport "os"\n\ntype S string\n\nvar _, _ = os.ReadFile("C" + S(":") + "/x")\n' > "$W/internal/a/c.go"; expect "P2-1 a named string type folds too" 3 "path or name"
-fresh; printf 'package a\n\nimport "os"\n\ntype X struct{}\n\nfunc (X) string(s string) string { return s }\n\nvar x X\nvar _, _ = os.ReadFile(x.string("/") + "/x")\n' > "$W/internal/a/c.go"; expect "pin P2-1 a method named string folds (strict, Muse P3-2)" 3 "path or name"
+fresh; printf 'package a\n\nimport "os"\n\ntype X struct{}\n\nfunc (X) string(s string) string { return s }\n\nvar x X\nvar _, _ = os.ReadFile(x.string("/") + "/x")\n' > "$W/internal/a/c.go"; expect "pin P2-1 a method named string folds (strict, review 2 P3-2)" 3 "path or name"
 uv '"/" + T("/host/share")'; expect "P2-1 a one-argument call between literals is judged folded" 3 "path or name"
 fresh; printf 'package a\n\nfunc f() string {\n\treturn ("x") + "//" + "host/share"\n}\n\nfunc g(s string) bool {\n\tswitch s {\n\tcase ("x") + "//" + "host/share":\n\t\treturn true\n\t}\n\treturn false\n}\n' > "$W/internal/a/c.go"; expect "ok P2-1 a parenthesis after return or case groups (no split reading)" 0
 uv 'T("a") + "/" + "/host/share"'; expect "P2-1 a run after a one-argument call is judged on its own too" 3 "path or name"
@@ -547,7 +547,7 @@ tf $'b, _ := os.ReadFile(string(\'C\') + ":/Windows/win.ini"); t.Log(len(b))'; e
 tf $'_ = os.WriteFile(filepath.Join(t.TempDir(), "."+string(\'.\'), "x"), []byte("x"), 0o644)'; expect "P2-2 a rune builds .. in a write" 3 "a rune literal"
 tf 'b, _ := os.ReadFile(filepath.Join("", "/etc/passwd")); t.Log(len(b))'; expect "P2-2 an empty first Join part does not lead" 3 "starts at a root or a drive"
 tf $'r := \'/\'\n\t_, _ = os.ReadFile("x")\n\t_ = r'; expect "ok P2-2 a rune outside a file call's path" 0
-# Muse P2-1: a number converted in a path, and a call or conversion between the literals of a path's + run
+# review 2 P2-1: a number converted in a path, and a call or conversion between the literals of a path's + run
 tf 'b, _ := os.ReadFile("C" + string(58) + "/x"); t.Log(len(b))'; expect "M P2-1 string(58) between literals" 3 "a number converted"
 tf 'b, _ := os.ReadFile("C" + string(rune(58)) + "/x"); t.Log(len(b))'; expect "M P2-1 string(rune(58)) between literals" 3 "a number converted"
 tf 'b, _ := os.ReadFile(string(47) + "etc/passwd"); t.Log(len(b))'; expect "M P2-1 a number conversion leads" 3 "a number converted"
@@ -557,7 +557,7 @@ fresh; printf 'package a\n\nimport "os"\n\ntype S string\n\nconst colon = 58\n\n
 fresh; printf 'package a\n\nimport "os"\n\ntype S string\n\nconst colon = 58\n\nvar _, _ = os.ReadFile("C" + (S(rune(colon)) + "/x"))\n' > "$W/internal/a/c.go"; expect "M P2-1 a conversion between literals inside an opened parenthesis" 3 "a call or a conversion between"
 tf 'b, _ := os.ReadFile(filepath.Join(dir, ("a" + dir) + "b")); t.Log(len(b))'; expect "ok M P2-1 a group closed between literals with no call" 0
 tf $'names := []string{"x"}\n\t_, _ = os.ReadFile(filepath.Join(dir, strconv.Itoa(5)))\n\t_, _ = os.ReadFile(filepath.Join(dir, names[0]))\n\t_, _ = os.Stat(filepath.Join(dir, piece(0, 5)))\n\t_, _ = os.ReadFile(filepath.Join(dir, clean(names[1])))\n\t_, _ = os.ReadFile("data/" + names[0] + ".json")\n\t_, _ = os.ReadFile(filepath.Join("a" + names[0], clean(names[1]) + ".txt"))'; expect "ok M P2-1 a package's call, an index, a name between literals and a two-argument call with numbers" 0
-# Muse P1-1: a literal inside a function literal or a composite literal can be the path itself
+# review 2 P1-1: a literal inside a function literal or a composite literal can be the path itself
 tf 'b, _ := os.ReadFile(func() string { return "/etc/passwd" }()); t.Log(len(b))'; expect "M P1-1 a function literal's return leads the path" 3 "inside a function or composite literal"
 tf 'b, _ := os.ReadFile([]string{"/etc/passwd"}[0]); t.Log(len(b))'; expect "M P1-1 a slice literal's element" 3 "inside a function or composite literal"
 tf 'b, _ := os.ReadFile(map[string]string{"k": "/etc/passwd"}["k"]); t.Log(len(b))'; expect "M P1-1 a map literal's element" 3 "inside a function or composite literal"
@@ -583,7 +583,7 @@ tf '_, _ = os.ReadFile("../.. /../x")'; expect "P2-3 a part of dots and a space 
 tf '_, _ = os.ReadFile(`..\..\..\x`)'; expect "P2-3 backslash separators" 3 "climbs 3"
 fresh; printf 'package m\n\nimport "os"\n\nvar _, _ = os.ReadFile("../x")\n' > "$W/r.go"; expect "P2-3 one .. from the worktree root" 3 "climbs 1"
 tf $'_, _ = os.ReadFile("../testdata/x")\n\t_, _ = os.ReadFile(filepath.Join("..", "..", "go.mod"))\n\t_, _ = os.ReadFile("a...b/../x")\n\t_, _ = os.ReadDir("..")'; expect "ok P2-3 reads that stay in the worktree" 0
-# P2-4 and Muse P1-2: reflect reaches UnsafePointer and UnsafeAddr by name
+# P2-4 and review 2 P1-2: reflect reaches UnsafePointer and UnsafeAddr by name
 tf 'p := reflect.ValueOf(reflect.ValueOf(&dir)).MethodByName("UnsafePointer").Call(nil)[0]; t.Log(p)'; expect "P2-4 MethodByName(\"UnsafePointer\")" 3 "names a method"
 uv '"Unsafe" + "Pointer"'; expect "P2-4 \"Unsafe\" + \"Pointer\" folds" 3 "names a method"
 uv '" UnsafeAddr "'; expect "P2-4 UnsafeAddr with spaces" 3 "names a method"
@@ -611,7 +611,7 @@ for f in memprofile blockprofile mutexprofile gocoverdir testlogfile fuzzcachedi
   tf "_ = flag.Set(\"test.$f\", \"x\")"; expect "P2-7 test.$f" 3 "testing flag"
 done
 tf $'_ = flag.Set("test.v", "true")\n\t_ = flag.Set("test.count", "1")\n\tt.Log("test.tracer", "mytest.trace", "test.trace2")'; expect "ok P2-7 other testing flags and near names" 0
-# P3-6 and Muse P3-1: an allowed written form spares only a decoded value that is the same text
+# P3-6 and review 2 P3-1: an allowed written form spares only a decoded value that is the same text
 expect_py "P3-6 an allowed written form does not spare a different decoded value" 'g.LITERAL_OK = frozenset([r"\x2essh"]); g.judge_literal("a.go", r"\x2essh", ".ssh", True)'
 expect_py "P3-6 a joined run borrows no entry when its decoded value differs" 'g.LITERAL_OK = frozenset([r"\x2e\x73\x73\x68"]); p = sys.argv[1] + "/p36.go"; open(p, "w").write("package a\n\nvar P = \"\\x2e\\x73\" + \"\\x73\\x68\"\n"); g.check_go_file(p, "internal/a/p36.go")'
 expect_py "P3-6 an allowed escaped form does not spare the listed word it decodes to" 'g.LITERAL_OK = frozenset([r"\x41ppData"]); g.judge_literal("a.go", r"\x41ppData", "AppData", True)'
@@ -647,6 +647,8 @@ tf $'f := func() string { return "" }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x
 tf $'f := func() string { return "" }\n\t_, _ = os.ReadDir(filepath.Join(dir, `x\\.` + f() + ".y"))'; expect "P2-2 a dots-only part after a backslash" 3 "could become .."
 tf $'f := func() string { return "." }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x/" + f() + "."))'; expect "P2-2 a call before a dots-only last value" 3 "could become .."
 tf $'f := func() string { return "." }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x/" + f() + strings.TrimSpace("") + "./y"))'; expect "P2-2 a dots-only first part after an empty conversion" 3 "could become .."
+tf $'f := func() string { return "." }\n\t_, _ = os.ReadDir(filepath.Join(dir, "x/" + f() + ". /y"))'; expect "gate P3 a call before a dot-and-space first part" 3 "could become .."
+tf $'f := func() string { return "a" }\n\tb, _ := os.ReadFile(filepath.Join(dir, "x/" + f() + ". b/y")); t.Log(len(b))'; expect "ok gate P3 a dot, a space and a name is no dots-only part" 0
 # outside a path, a call between literals is not folded: the decided known limit (owner 12-09 GATE-SPELL-Q), pinned
 tf $'f := func() string { return "" }\n\tm := reflect.ValueOf(t).MethodByName("Unsafe" + f() + "Pointer"); _ = m'; expect "ok a call between the parts of a ruled method name (the known limit)" 0
 tf $'f := func() string { return "" }\n\t_ = flag.Set("test." + f() + "cpuprofile", dir)'; expect "ok a call between the parts of a testing flag (the known limit)" 0

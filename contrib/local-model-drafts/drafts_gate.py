@@ -688,7 +688,7 @@ def string_spans(code):
     return spans
 
 
-# Fix set 12-09 (S6) and fix pass 1 (P2-1, P3-5, Muse P2-1). Go folds string literals joined by + into one constant,
+# Fix set 12-09 (S6) and fix pass 1 (P2-1, P3-5, review 2 P2-1). Go folds string literals joined by + into one constant,
 # through grouping parentheses and through conversions such as string(":") or S(":") (type S string). Between two
 # literals of one run stand closing parentheses, one +, then opening parentheses or a name and a parenthesis (T( or
 # pkg.T(). A parenthesis after ), ] or }, or one that holds a comma at its level, is a call's: it ends the run. A name
@@ -847,18 +847,18 @@ ROOTED = re.compile(r"^[\\/]|^[A-Za-z]:")
 # A ".." part of a path (fix pass 1, P2-3), with either separator; a part of dots and spaces counts too (Windows
 # drops trailing dots and spaces from a name, so ".. " is "..").
 # A path part made of dots only at the end of a value ("x/.", ".") or at its start ("./x", ".."): a call next to it
-# could complete a ".." part (fix pass 2).
+# could complete a ".." part (fix pass 2). At the start a space counts like a dot (". /y"), as in DOTDOT.
 DOTS_LAST = re.compile(r"(?:^|[\\/])\.+$")
-DOTS_FIRST = re.compile(r"^\.+(?:[\\/]|$)")
+DOTS_FIRST = re.compile(r"^\.[. ]*(?:[\\/]|$)")
 DOTDOT = re.compile(r"(?:^|(?<=[\\/]))\.\.[. ]*(?=[\\/]|$)")
 # Go ends a statement at a line end after a name (fix pass 1, P1-1): os.ReadFile, a newline, then ( is a value and a
 # parenthesised expression, not a call. Comments are gone by now (one holding a newline reads as a newline).
 SPACE_INLINE = re.compile(r"[ \t]*")
 # Two literals of one + run with a call or a conversion between them that is not itself a run of literals
-# ("C" + string(58) + "/x", Muse P2-1): the gap is ) +, operands joined by +, then + and ( or T(.
+# ("C" + string(58) + "/x", review 2 P2-1): the gap is ) +, operands joined by +, then + and ( or T(.
 BETWEEN = re.compile(r"[\s)]*\+(?P<mid>.*?)\+(?:[\s(]|[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)?\s*\()*", re.S)
 # A name (not a selector) with one argument that holds a number (a conversion takes exactly one): string(58),
-# string(rune(47)), S(46) for type S string (Muse P2-1). A number inside [ ] is an index; one inside a string literal
+# string(rune(47)), S(46) for type S string (review 2 P2-1). A number inside [ ] is an index; one inside a string literal
 # is blanked.
 LOCAL_CALL = re.compile(r"(?<![\w.])[A-Za-z_]\w*\s*\(")
 NUMBER = re.compile(r"(?<![\w.])\d")
@@ -886,7 +886,7 @@ def runs_in(code, spans, where, s, e):
 
 def braced(blank, s, e, starts):
     """Which of the positions starts (sorted, inside [s, e)) stand inside a { opened in [s, e): a function literal's
-    body or a composite literal's element, whose value can be the argument's own (Muse P1-1)."""
+    body or a composite literal's element, whose value can be the argument's own (review 2 P1-1)."""
     out, stack, opened, it = set(), [], 0, iter(starts)
     nxt = next(it, None)
     for i in range(s, e):
@@ -933,7 +933,8 @@ def fold_risk(left, leads, right):
     not chase paths built by expressions; it refuses only where folding matters). The call's value is unknown, so:
     after a leading run that may end as "" or one letter, it could complete a root ("" + f() + "x") or a drive
     ("C" + f() + "/x"); beside a path part made of dots only, it could complete a ".." part ("." + f() + "./x").
-    Elsewhere ("testdata/" + t.Name() + ".golden") it cannot."""
+    Elsewhere ("testdata/" + t.Name() + ".golden") the call passes. This is a tripwire for a part that a literal
+    begins and the call completes; a path that calls build on their own (f() + "" + g()) is not chased."""
     lefts = suffix_values(left)
     if leads and any(len(v) < 2 and (not v or (v.isascii() and v.isalpha())) for v in lefts):
         return "a leading part that could become a root or a drive"
