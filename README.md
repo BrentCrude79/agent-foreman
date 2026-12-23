@@ -25,7 +25,11 @@ on the code instead of on builds, logs and waiting.
   name.
 - **Optional local-model drafts.** Tests-only coverage, bug hunts that prove
   themselves with a failing test, and checkable first drafts on idle hardware
-  you own, behind a static safety gate (Windows; `contrib/local-model-drafts`).
+  you own, behind a static safety gate (`contrib/local-model-drafts`). Work that
+  is cut off by a game, a crash or a turn limit is kept and continued.
+- **Measures its own team.** A calibration kit scores each reviewer on planted
+  defects (`contrib/calibration`), and a ledger shows what each delegated job
+  cost your main agent (`contrib/ledger`).
 
 Website: https://agentforeman.app
 
@@ -425,7 +429,19 @@ Put suites on hosts in this order of preference and tell the owner:
 1. the strongest spare machine first;
 2. other idle machines;
 3. the owner's own desktop last, with short checks only (`gotest` or `node` slots
-   of 1 or 2, never the whole heavy suite).
+   of 1 or 2, never the whole heavy suite). A desktop that also serves a large
+   local model has little RAM to spare for tests.
+
+Rules that kept several machines busy without getting in each other's way:
+- One test set at a time per machine, behind one lock that Go suites and app
+  builds share. A second run waits or goes elsewhere.
+- App builds may overflow to a second builder. Check once that both produce the
+  same bytes for the same commit, and never let the tools read or name the
+  signing files.
+- A job that encodes video or otherwise needs the graphics card of a machine that
+  serves a model reserves the card first, and gives it back.
+- A ten-second test should not wait hours behind a long suite. Keep a second
+  machine, or a slot, for short runs.
 
 A suite's `hosts` list is the order of preference; `slots` are the limits.
 Grading drafts on a remote host (the contrib pipeline, below) keeps static checks
@@ -504,9 +520,26 @@ encode what they want in the route table and in the plan step. Worked examples:
 
 - A reviewer is never the model that wrote the code. Route by writer: for code
   written by model A, A is excluded from the list.
-- Prefer a reviewer stronger than the writer. Order the list strongest first;
-  fall through to a weaker one only when the stronger is busy, and note it in
-  the review brief.
+- Grade by the code change, not by the feature. Timers, cancellation, locks and
+  leases are concurrency work wherever they appear, and get the review that
+  concurrency gets.
+- Fit the review team to the grade. One worked example: the highest-impact code
+  (keys, trust, deletion) gets two outside reviewers plus a bug hunt that must
+  prove its finding with a failing test; other security code gets two outside
+  reviewers; ordinary risky code gets one; user interface and copy get your own
+  diff review.
+- Choose the team by measurement. Reviewers from different model families miss
+  different bugs, so a pair often finds more than its best member. Plant known
+  defects in small cases, add clean controls, give every reviewer the same brief
+  and keep the answer key to yourself: `contrib/calibration` does the scoring.
+  Repeat it when a model changes.
+- Keep a review brief the size of a checklist: one commit range or file set, one
+  set of questions, the grade on the first line. Split a wide review into one
+  target per job and join the results.
+- Name every tool a reviewer has, and say that the rest are refused. A reviewer
+  that cannot run tests should be told so, or it spends its turns trying.
+- Never ask a model to report "by turn 40" or "before it costs a dollar": it
+  cannot see either number. The program that runs it ends the run.
 - Weekly-quota pacing. If a reviewer has a quota that resets weekly and unused
   quota is lost, route more ordinary reviews to it as the reset nears, and keep
   it clear for the highest-grade work on the day it resets.
@@ -677,6 +710,26 @@ one):
     own memory guide, and check free disk first: packs run from tens of GB to
     over a hundred.
 
+**What to expect.** Two setups measured by the maintainers in December 2026, as
+points of comparison, not promises:
+- A mixture-of-experts model of 95B in total with 7B active (NemoChonk-Nano) on
+  Basalt 0.10, on a 12 GB card with all of its experts in system RAM: 72 to 77
+  tokens a second writing code, and a 64K-token prompt read in 75 seconds.
+- A dense 30B coding model (Muse Glimmer 1.5) with a small draft model beside it,
+  on a ROCm build of llama.cpp and a 16 GB card: about 58 tokens a second.
+
+**RAM matters as much as the card.** With experts in system RAM, gate a start on
+the model's full footprint in available RAM. If there is not enough, let the
+system page out idle desktop apps first, and never the window in use, chat,
+voice, audio or screen capture. Starting without the room cost the maintainers a
+threefold slowdown. Treat an engine's low-RAM refusal as "retry later", not as a
+failed job.
+
+**Stay out of the owner's way.** Pause a local model for a running game or a
+video-generation job and come back after about ten quiet minutes; on a card that
+also does voice, give way at once and return when voice is idle. Other reasons to
+pause rarely pay.
+
 **Connect:**
 - The search pair: the config keys in "The search pair" below.
 - A larger model: the draft pipeline's `drafts.env` (`DRAFTS_MODEL`,
@@ -730,13 +783,16 @@ reranker on 18182, override with `embedPort` and `rerankPort`.
   read, or when they or the scan rules differ from the ones the index was
   built with: after changing a list or updating Agent Foreman, run
   `search index` again (after a rule change it rebuilds everything).
+- Refresh the index every night (`foreman search index`, from a scheduler entry
+  the owner agreed to), so that briefs are seeded from current code.
 
 ### The draft pipeline (optional)
 
 `contrib/local-model-drafts/` holds scripts that let a local model write
 drafts: tests-only coverage, bug hunts that prove themselves with a failing
 test, and checkable first drafts, using idle time on a machine you own. It is
-not part of the Go program. It needs Git Bash and Python 3 on Windows. Its
+not part of the Go program. The model runner is Windows PowerShell, with Git Bash
+and Python 3; the queue scripts themselves also run on macOS's bash 3.2. Its
 important parts are a static gate that refuses a model's patch before anything
 runs, a runner that works on a copy, a queue ordered by file name, and a grade
 step. Read its own `README.md` before using it; the owner must decide whether
@@ -744,6 +800,49 @@ to use it at all. The gate judges the whole of every changed Go file and every
 ignored Go file, so some files are off limits to the model (anything the gate
 already refuses, generated code, files that contain a flagged literal); list
 them so draft briefs can say "Files you cannot edit".
+
+New in 0.1.2:
+- **Two writers, one queue.** Each runner has its own lane and takes the other's
+  work when its own is empty. A job can be pinned to one of them, so that a model
+  never reviews code it wrote.
+- **Nothing is thrown away.** A draft cut off by a game, a pause or low RAM is
+  committed and continued; a cut-off hunt or test job keeps its partial work on a
+  branch of its own.
+- **Progress file and report point.** Every job writes a block per finished item.
+  At 85% of its turns a job with no report is ended, and one short report-only
+  job writes the report from those blocks.
+- **One target per job.** `--targets FILE` writes one job per target, and the
+  results come back as one report.
+- **Remote jobs.** A whole job (model, tools, tests, git) can run on a second
+  Windows machine and send back only a patch, which is checked before it is
+  applied (`contrib/local-model-drafts/remote-job`).
+
+The order that worked for drafts: a brief, the local draft, a first pass by an
+outside reviewer, fixes for the findings you confirmed, the reviews its grade
+needs, a finishing writer, then your own diff review and tests. A draft never
+lands as it came. Put drafts on the critical path first, then other drafts, then
+hunts, then coverage.
+
+Hunts go to the free local model first. Spend a limited or paid model only on the
+targets where it came back empty. Whatever a worker finishes is committed where a
+reviewer can check it out, never left only in a report.
+
+### Field lessons
+
+- Keep helper scripts outside scratch folders: a cleanup will take them.
+- A script that waits for a run must match only that run's own lines, not any line
+  that looks like success.
+- A long command line fails on Windows. Copy a script over and run that.
+- Take a script's hash from the git blob, not from the working file: line ends
+  differ between machines.
+- The first build after a change is not a timing sample.
+- A bug hunt that ran no test found nothing out. Check that the test really ran
+  before you count its "nothing found".
+- Before a test on a phone or a TV: keep the device awake, hold off updates and
+  restarts, set and check the log levels, confirm the sign-in, and make sure
+  nobody is using it.
+- An agent's shell tool has a time limit of its own. Run anything longer than a
+  minute or two in the background, with its output in a file.
 
 ## Safety
 
@@ -800,8 +899,11 @@ After writing the config:
 - `worker task -print` prints a Windows command only; for cron or systemd write
   the unit yourself.
 - The bundled pair script targets a Windows model host.
-- The contrib pipeline is Windows-first (Git Bash and Python 3) and is a pilot,
-  not a supported product.
+- The contrib pipeline is Windows-first (its model runner and gate need Windows)
+  and is a pilot, not a supported product.
+- Remote jobs run the model's code under the account you connect with. The checks
+  on what comes back protect the machine that receives it; they are not a sandbox
+  for the machine that runs it.
 - Review route tables and reviewer entries are config, but the writer rules,
   capacity pacing and fallback logic are what you build; there is no scheduler
   that knows your quota.
