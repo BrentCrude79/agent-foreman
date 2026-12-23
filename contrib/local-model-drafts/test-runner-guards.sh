@@ -25,6 +25,7 @@ cat > "$S/run.sh" <<'EOF'
 for i in 1 2 3 4 5; do echo "Report line $i: the draft changed internal/a/a.go and left its open choices for review."; done
 [ "${STUB_CHANGES:-0}" = 1 ] && echo "CHANGES"
 [ "${STUB_GATE:-0}" = 1 ] && echo "12-01 12:00:00 ok w go test ./internal/a/" >> "$DRAFTS_GATE_LOG"
+echo "Verdict: ACCEPT"
 echo "Outcome: ok"
 exit 0
 EOF
@@ -54,7 +55,7 @@ DRAFTS_MAXLOOPS=2 drun dr-t4 1 0 0
 t '[ "$(where dr-t4)" = held ] && grep -q "no command went through the safety gate" "$S/runs/dr-t4/reason.txt" && grep -q "held: dr-t4 (a draft) changed files but ran no command" "$S/dr-t4.out" && ! grep -q "stop: dr-t4" "$S/dr-t4.out" && grep -q "loop limit reached" "$S/dr-t4.out"' "a draft with changes and no gate line was not held (or stopped the queue): $(where dr-t4)"
 DRAFTS_MAXLOOPS=2 drun fx-t6 1 0 0 fixtest
 t '[ "$(where fx-t6)" = held ] && grep -q "stop: fx-t6 ran no command through the safety gate" "$S/fx-t6.out" && ! grep -q "loop limit reached" "$S/fx-t6.out"' "a test-writing job with no gate line did not stop the queue: $(where fx-t6) ($(tail -3 "$S/fx-t6.out" | tr '\n' ' '))"
-drun lt-t5 1 0 1
+drun lt-t5 0 0 1
 t '[ "$(where lt-t5)" = done ]' "ok: a plain logtriage job was held: $(where lt-t5)"
 
 # ---- remote-gotest.sh: --dir and --rev are checked before anything is sent

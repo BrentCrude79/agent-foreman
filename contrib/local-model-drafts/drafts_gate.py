@@ -71,7 +71,14 @@ _WT = _conf("DRAFTS_WORKTREES")
 if not _WT.strip():
     _WT = "|".join(os.path.join(kv.split("=", 1)[1], ".claude", "worktrees")
                    for kv in _conf("DRAFTS_REPOS").split() if "=" in kv and kv.split("=", 1)[1])
-WORKTREE_ROOTS = [os.path.normcase(os.path.normpath(w)) + os.sep for w in _WT.split("|") if _abs_path(w.strip())]
+# Each root also counts by its resolved name: the system reports the working folder that way (macOS: /private/var for
+# /var). Both spellings name the same configured folder.
+WORKTREE_ROOTS = []
+for _w in _WT.split("|"):
+    if _abs_path(_w.strip()):
+        for _r in (os.path.normpath(_w), os.path.realpath(_w)):
+            if os.path.normcase(_r) + os.sep not in WORKTREE_ROOTS:
+                WORKTREE_ROOTS.append(os.path.normcase(_r) + os.sep)
 SETENV_PREFIX = _conf("DRAFTS_SETENV_PREFIX", "APP_")
 # The prefix must look like NAME_ (capital letters and digits, then one underscore): an empty or odd prefix would
 # let t.Setenv set any variable. Anything else allows no Setenv call at all (fails closed).
@@ -1241,10 +1248,13 @@ def check_dot_git(wt):
     if not text.startswith("gitdir: ") or text.rstrip("\r\n").count("\n") != 0:
         raise Refused("the worktree's .git is not a single gitdir line")
     top = os.path.normpath(wt)
-    want = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(top))), ".git", "worktrees",
-                        os.path.basename(top))
+    # git writes the resolved path (macOS: /private/var for /var), so the folders above the worktree may be links.
+    # The worktree folder itself is never resolved.
+    tops = (top, os.path.join(os.path.realpath(os.path.dirname(top)), os.path.basename(top)))
+    wants = [os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(t))), ".git", "worktrees",
+                          os.path.basename(t)) for t in tops]
     got = text[len("gitdir: "):].strip()
-    if os.path.normcase(os.path.normpath(got)) != os.path.normcase(os.path.normpath(want)):
+    if os.path.normcase(os.path.normpath(got)) not in [os.path.normcase(os.path.normpath(w)) for w in wants]:
         raise Refused("the worktree's .git points somewhere else")
 
 

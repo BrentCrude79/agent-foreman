@@ -139,8 +139,8 @@ t '[ -z "$got" ]' "gofmt shim passes on: $got"
 # --- the remote scripts: both set GOWORK and GOENV off
 for f in grade-go.ps1 run-go.ps1; do
   p=$PSDIR/$f
-  t 'grep -q "^\$env:GOWORK = .off.\s*$" "$p" && grep -q "^\$env:GOENV = .off.\s*$" "$p"' "$f: GOWORK/GOENV not off"
-  t 'grep -q "^\$env:GOFLAGS = .-mod=readonly -buildvcs=false.\s*$" "$p"' "$f: GOFLAGS lacks -buildvcs=false"
+  t 'grep -q "^ *\$env:GOWORK = .off.\s*$" "$p" && grep -q "^ *\$env:GOENV = .off.\s*$" "$p"' "$f: GOWORK/GOENV not off"
+  t 'grep -q "^ *\$env:GOFLAGS = .-mod=readonly -buildvcs=false.\s*$" "$p"' "$f: GOFLAGS lacks -buildvcs=false"
 done
 
 # --- every git the library ran carried the no-hooks, no-fsmonitor flags

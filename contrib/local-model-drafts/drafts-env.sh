@@ -17,15 +17,14 @@ load_drafts_env() {
 # with $ or ~ stays as typed, so it is never a usable absolute path here and the shim refuses.
 # Usage: . drafts-env.sh; load_drafts_env_literal <folder holding drafts.env>
 load_drafts_env_literal() {
-  local envf=${1:-.}/drafts.env line k v
-  local -A seen=()
+  local envf=${1:-.}/drafts.env line k v seen=" "   # seen: a list, since bash 3.2 (macOS) has no associative arrays
   [ -r "$envf" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
     [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?(DRAFTS_[A-Za-z0-9_]+)=(.*)$ ]] || continue
     k=${BASH_REMATCH[2]}; v=${BASH_REMATCH[3]}
-    [ -n "${seen[$k]:-}" ] && continue
-    seen[$k]=1
+    case $seen in *" $k "*) continue ;; esac
+    seen="$seen$k "
     v=${v%"${v##*[![:space:]]}"}
     if [ ${#v} -ge 2 ] && { [ "${v:0:1}" = '"' ] || [ "${v:0:1}" = "'" ]; } && [ "${v: -1}" = "${v:0:1}" ]; then
       v=${v:1:${#v}-2}

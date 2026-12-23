@@ -58,19 +58,27 @@ mkdir -p "$WORK" "$HOME_DIR/runs" || exit 2
 trap 'rm -rf "$WORK"' EXIT
 LOG=$HOME_DIR/runs/remote-$LABEL.log
 TAR=$WORK/src-$LABEL.tar
-enc() { iconv -f utf-8 -t utf-16le | base64 -w0; }
+enc() { iconv -f utf-8 -t utf-16le | base64 | tr -d '\r\n'; }
 quiet() { grep -v -E 'post-quantum|store now|upgraded|CLIXML|Objs' ; }
 
 # Files to ship. Gitignored files are excluded by --exclude-standard; the grep is a second guard in case one is
 # ever tracked or un-ignored by mistake. Case-blind (grep -i): the remote host ignores case, so Key_Private.go
 # or X.KEY must be skipped too.
+# keep: the NUL-separated names on stdin without the skipped ones. macOS's grep has no NUL mode (its -z unpacks), so
+# the names go one per line; a name holding a newline could slip past the pattern, so it stops the run.
+keep() {
+  cat > "$WORK/names"
+  [ "$(tr -cd '\n' < "$WORK/names" | wc -c)" -eq 0 ] || { echo "a file name holds a newline: nothing is sent" >&2; return 2; }
+  tr '\0' '\n' < "$WORK/names" | { grep -v -i -E "$SKIP" || [ $? -eq 1 ]; } | tr '\n' '\0'
+}
+IGN=""; tar --version 2>/dev/null | grep -q GNU && IGN=--ignore-failed-read
 if [ -n "$REV" ]; then
   # Committed tree only: the file list at REV minus the skip pattern, so the same exclusions apply.
-  git -C "$SRC" ls-tree -r -z --name-only "$REV" | grep -zv -i -E "$SKIP" \
-    | git -C "$SRC" archive --format=tar -o "$TAR" --pathspec-from-file=- --pathspec-file-nul "$REV"
+  git -C "$SRC" ls-tree -r -z --name-only "$REV" | keep > "$WORK/list" || exit 2
+  [ -s "$WORK/list" ] && < "$WORK/list" git -C "$SRC" archive --format=tar -o "$TAR" --pathspec-from-file=- --pathspec-file-nul "$REV"
 else
-  git -C "$SRC" ls-files -co --exclude-standard -z | grep -zv -i -E "$SKIP" \
-    | tar -C "$SRC" --null -T - --ignore-failed-read -cf "$TAR" 2>/dev/null
+  git -C "$SRC" ls-files -co --exclude-standard -z | keep > "$WORK/list" || exit 2
+  [ -s "$WORK/list" ] && tar -C "$SRC" $IGN -cf "$TAR" --null -T - < "$WORK/list" 2>/dev/null
 fi
 [ -s "$TAR" ] || { echo "empty snapshot"; exit 2; }
 
