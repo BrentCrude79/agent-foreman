@@ -15,27 +15,36 @@ and this checker would not. Refused:
   drive letter, a backslash, a colon (NTFS stream), a control byte, an empty, "." or ".." part, a part equal to
   .git in any letter case (also with trailing dots or spaces, Unicode characters that some file systems ignore, or
   the short name git~1), a part ending in a dot or a space, a part with "~" and a digit (a Windows short name), a
-  Windows device name (CON PRN AUX NUL COM1-9 LPT1-9 CONIN$ CONOUT$ CLOCK$, any case, any extension), a path
+  Windows device name (CON PRN AUX NUL COM0-9 LPT0-9 CONIN$ CONOUT$ CLOCK$, any case, any extension), a path
   over 400 bytes, or that is not UTF-8;
-- two target names that are equal after Unicode NFC and case folding, and a new name that equals a path (or
-  folder) of the base only after folding;
+- a name, or a folder of one, that equals a link or gitlink of the base only after Unicode NFC and case folding;
+- two target names that are equal after Unicode NFC and case folding; a target's folder that folds onto another
+  target (a file and a folder of one name; a deleted file and a folder of exactly its spelling are allowed), or
+  onto another target's folder with a different spelling; and a new name that equals a path (or folder) of the
+  base only after folding;
 - names that do not agree between the diff --git line and the ---, +++, rename and copy lines;
 - contradictions git would refuse: new and deleted mode together, a rename or copy that is also new or deleted, a
   repeated header, a similarity over 100%, a lone old or new mode line, a file patch with nothing in it, a binary
   patch without a full index line, an empty patch;
-- over 5000 file patches, over 200 MB of declared binary output;
+- over 5000 file patches, over 200 MB of binary output;
+- a binary block (both blocks of a binary patch, forward and reverse) that does not decode: each block's base85
+  lines are decoded and inflated, never past the cap; "literal N" must inflate to exactly N bytes, which count
+  against the 200 MB; "delta N" must inflate to its N bytes of delta, and the target size in the delta's header
+  counts against the 200 MB; at most 400 MB are inflated per patch;
 - a line it cannot parse, a hunk with too few or too many lines, a patch not ending in a newline, over 20 MB.
 """
+import base64
 import re
 import sys
 import unicodedata
+import zlib
 
 LIMIT = 20 * 1024 * 1024
 MAX_FILES = 5000
 MAX_PATH = 400
 MAX_BINARY = 200 * 1024 * 1024
 DEVICES = set(["con", "prn", "aux", "nul", "conin$", "conout$", "clock$"] +
-              ["com%d" % d for d in range(1, 10)] + ["lpt%d" % d for d in range(1, 10)] +
+              ["com%d" % d for d in range(0, 10)] + ["lpt%d" % d for d in range(0, 10)] +
               ["com" + chr(c) for c in (0xB9, 0xB2, 0xB3)] + ["lpt" + chr(c) for c in (0xB9, 0xB2, 0xB3)])
 NL = 10
 BS = 92  # backslash
@@ -177,17 +186,27 @@ class Base(object):
     def __init__(self, modes):
         self.modes = modes
         self.folded = {}
+        self.link_folds = set()
         for p in modes:
             for q in parents(p):
                 try:
                     self.folded.setdefault(fold(q), set()).add(q)
                 except UnicodeDecodeError:
                     pass
+            if modes[p] in MODES_LINK:
+                try:
+                    self.link_folds.add(fold(p))
+                except UnicodeDecodeError:
+                    pass
 
     def check_link(self, p):
+        """p (a checked UTF-8 path) or a folder of it is a link or gitlink of the base, also only after folding."""
         for q in parents(p):
             if self.modes.get(q) in MODES_LINK:
                 return "a name in or at a link or gitlink of the base (%s)" % q.decode("utf-8", "replace")
+            if fold(q) in self.link_folds:
+                return "a name in or at a link or gitlink of the base only after case folding (%s)" % \
+                    q.decode("utf-8", "replace")
         return None
 
     def check_new(self, p):
@@ -257,13 +276,61 @@ def b85_line_ok(line):
     return all(x in B85 for x in body)
 
 
+def b85_line_bytes(line, at):
+    """The bytes of one checked base85 line (b85_line_ok): its length letter says how many of the decoded bytes
+    count."""
+    c = line[0]
+    n = c - 64 if 65 <= c <= 90 else c - 96 + 26
+    try:
+        raw = base64.b85decode(line[1:])
+    except ValueError:
+        raise Refused("binary patch data that does not decode at line %d" % at)
+    return raw[:n]
+
+
+def inflate_exact(raw, size, at):
+    """raw inflated (zlib), at most size + 1 bytes made; refused unless it is one whole stream of exactly size
+    bytes."""
+    d = zlib.decompressobj()
+    try:
+        out = d.decompress(raw, size + 1)
+    except zlib.error:
+        raise Refused("binary patch data that does not inflate at line %d" % at)
+    if len(out) != size or not d.eof or d.unused_data or d.unconsumed_tail:
+        raise Refused("binary patch data that does not inflate to its declared size at line %d" % at)
+    return out
+
+
+def delta_target_size(data, at):
+    """The target size of a git binary delta: its header is two sizes (source, then target), each 7 bits a byte,
+    low bits first, the high bit set on every byte but the last."""
+    i = 0
+    vals = []
+    for _ in range(2):
+        v = 0
+        shift = 0
+        while True:
+            if i >= len(data) or shift > 63:
+                raise Refused("a binary delta with a bad header at line %d" % at)
+            c = data[i]
+            i += 1
+            v |= (c & 0x7F) << shift
+            shift += 7
+            if not c & 0x80:
+                break
+        vals.append(v)
+    return vals[1]
+
+
 class Run(object):
-    """What one patch has used so far: targets, binary bytes."""
+    """What one patch has used so far: targets, their folders, binary bytes."""
 
     def __init__(self, base):
         self.base = base
-        self.targets = {}
+        self.targets = {}    # folded target name -> (name, is a deletion)
+        self.folders = {}    # folded folder of a target -> (spelling, every target under it is a deletion)
         self.binary = 0
+        self.inflated = 0
 
 
 def check_bytes(data, limit=LIMIT, base=None):
@@ -304,7 +371,26 @@ def check_names(run, a, b, is_new, is_del, start):
     t = fold(b)
     if t in run.targets:
         raise Refused("two target names that are equal after case folding (line %d)" % start)
-    run.targets[t] = 1
+    # A file and a folder of one name, in any spelling, is refused; a deleted file and a folder of exactly its
+    # spelling (a file replaced by a folder, or the other way round) is not.
+    if t in run.folders:
+        q, only_del = run.folders[t]
+        if q != b or not (is_del or only_del):
+            raise Refused("a target name that folds onto a folder of another target (line %d)" % start)
+    for q in parents(b)[:-1]:
+        fq = fold(q)
+        if fq in run.targets:
+            name, was_del = run.targets[fq]
+            if name != q or not (is_del or was_del):
+                raise Refused("a folder of a target that folds onto another target (line %d)" % start)
+        if fq in run.folders:
+            name, only_del = run.folders[fq]
+            if name != q:
+                raise Refused("two folders of targets that are equal only after case folding (line %d)" % start)
+            run.folders[fq] = (name, only_del and is_del)
+        else:
+            run.folders[fq] = (q, is_del)
+    run.targets[t] = (b, is_del)
 
 
 def check_file(lines, i, run=None):
@@ -490,19 +576,34 @@ def check_binary_block(lines, i, run=None):
     m = RE_BIN.fullmatch(lines[i]) if i < total else None
     if not m:
         raise Refused("a binary patch without a literal or delta line at line %d" % (i + 1))
-    if run is not None:
-        run.binary += int(m.group(2))
+    if run is None:
+        run = Run(Base({}))
+    at = i + 1
+    kind, size = m.group(1), int(m.group(2))
+    # Checked before anything is inflated: a literal's size is its output; a delta's size is the delta itself.
+    if kind == b"literal":
+        run.binary += size
         if run.binary > MAX_BINARY:
-            raise Refused("over %d bytes of declared binary output at line %d" % (MAX_BINARY, i + 1))
+            raise Refused("over %d bytes of binary output at line %d" % (MAX_BINARY, at))
+    elif size > MAX_BINARY:
+        raise Refused("a binary delta over %d bytes at line %d" % (MAX_BINARY, at))
+    run.inflated += size
+    if run.inflated > 2 * MAX_BINARY:
+        raise Refused("over %d bytes of binary data to inflate at line %d" % (2 * MAX_BINARY, at))
     i += 1
-    data = 0
+    raw = []
     while i < total and lines[i] != b"":
         if not b85_line_ok(lines[i]):
             raise Refused("line %d is not binary patch data" % (i + 1))
-        data += 1
+        raw.append(b85_line_bytes(lines[i], i + 1))
         i += 1
-    if i >= total or data == 0:
+    if i >= total or not raw:
         raise Refused("an unterminated binary patch block before line %d" % (i + 1))
+    data = inflate_exact(b"".join(raw), size, at)
+    if kind == b"delta":
+        run.binary += delta_target_size(data, at)
+        if run.binary > MAX_BINARY:
+            raise Refused("over %d bytes of binary output at line %d" % (MAX_BINARY, at))
     return i + 1
 
 

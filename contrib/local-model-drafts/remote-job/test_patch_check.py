@@ -3,12 +3,15 @@
 Patches are built from lists of lines joined with a newline byte, so no test text needs escape sequences. The
 GitApply class makes real patches with git in a scratch repository, checks them against the real base tree
 (`git ls-tree -r -z`) and applies the accepted ones with `git apply --index --binary`."""
+import base64
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from unittest import skipUnless
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -66,6 +69,44 @@ def tree(*entries):
 
 LINKS = tree(("100644", "pkg/a.go"), ("120000", "link"), ("120000", "ld"), ("160000", "sub"),
              ("100644", "README.md"), ("100644", "Docs/guide.md"))
+EMPTY_LITERAL = ("literal 0", "HcmV?d00001", "")
+
+
+def b85_lines(data, deflate=True):
+    """data as git writes a binary block's lines: zlib, then 52 bytes a line, a length letter and base85."""
+    z = zlib.compress(data) if deflate else data
+    out = []
+    for k in range(0, len(z), 52):
+        chunk = z[k:k + 52]
+        n = len(chunk)
+        c = chr(ord("A") + n - 1) if n <= 26 else chr(ord("a") + n - 27)
+        out.append(c.encode("ascii") + base64.b85encode(chunk, pad=True))
+    return out
+
+
+def binary(kind, size, data, deflate=True, reverse=EMPTY_LITERAL):
+    """A binary modification of x.bin: one block of the given kind and declared size, then the reverse block."""
+    return P("diff --git a/x.bin b/x.bin", FULL, "GIT binary patch", "%s %d" % (kind, size),
+             *b85_lines(data, deflate), "", *reverse)
+
+
+def delete(path):
+    return P("diff --git a/%s b/%s" % (path, path), "deleted file mode 100644", "index 4444444..0000000",
+             "--- a/%s" % path, "+++ /dev/null", "@@ -1 +0,0 @@", "-a")
+
+
+class SmallCap(object):
+    """patch_check.MAX_BINARY set to n for a with block."""
+
+    def __init__(self, n):
+        self.n = n
+
+    def __enter__(self):
+        self.old = patch_check.MAX_BINARY
+        patch_check.MAX_BINARY = self.n
+
+    def __exit__(self, *a):
+        patch_check.MAX_BINARY = self.old
 
 
 def refused(data, base=b""):
@@ -114,6 +155,17 @@ class Accepted(unittest.TestCase):
     def test_binary(self):
         self.ok(P("diff --git a/img/a.bin b/img/a.bin", "new file mode 100644", FULL,
                   "GIT binary patch", "literal 0", "HcmV?d00001", "", "literal 0", "HcmV?d00001", ""))
+
+    def test_binary_literal_and_delta_that_decode(self):
+        body = bytes(range(256)) * 3
+        self.ok(binary("literal", len(body), body))
+        delta = bytes([10, 0xAC, 0x02]) + b"ops"          # source 10, target 300
+        self.ok(binary("delta", len(delta), delta))
+
+    def test_file_replaced_by_a_folder_and_shared_folders(self):
+        self.ok(delete("x") + add("x/y"))
+        self.ok(add("x/y") + delete("x"))
+        self.ok(add("dir/x") + add("dir/y"))
 
     def test_two_files_and_no_newline_marker(self):
         self.ok(edit() + P("diff --git a/b.txt b/b.txt", H1, "--- a/b.txt", "+++ b/b.txt", "@@ -1 +1 @@", "-x",
@@ -250,7 +302,7 @@ class Refusals(unittest.TestCase):
 
     def test_device_names(self):
         for p in ("CON", "aux.txt", "nul", "com1", "lpt9.txt", "CONIN$", "conout$.txt", "clock$", "dir/Prn.tar.gz",
-                  "COM" + chr(0xB9)):
+                  "COM" + chr(0xB9), "COM0", "lpt0.txt", "dir/Com0"):
             self.no(add(p), "device name")
 
     def test_case_and_nfc_pairs(self):
@@ -258,6 +310,20 @@ class Refusals(unittest.TestCase):
         nfc = "caf" + chr(0xE9) + ".txt"
         nfd = "cafe" + chr(0x301) + ".txt"
         self.no(add(nfc) + add(nfd), "folding")
+
+    def test_a_folded_target_and_a_folder_of_another(self):
+        self.no(add("a") + add("A/b"), "folds onto")
+        self.no(add("x/y") + add("X"), "folds onto")
+        self.no(add("x/y") + add("x"), "folds onto")           # a file and a folder of one name, same spelling
+        self.no(add("Dir/x") + add("dir/y"), "only after case folding")
+        self.no(add("Dir/x") + delete("dir/y"), "only after case folding")
+        self.no(delete("x") + add("X/y"), "folds onto")          # a deleted file, a folder of another spelling
+
+    def test_a_link_of_the_base_hit_only_after_folding(self):
+        self.no(edit(path="LINK"), "link or gitlink of the base only after case folding", LINKS)
+        self.no(edit(path="Ld/x"), "link or gitlink of the base only after case folding", LINKS)
+        self.no(edit(path="SUB/x.go"), "link or gitlink of the base only after case folding", LINKS)
+        self.no(delete("lInk"), "link or gitlink of the base only after case folding", LINKS)
 
     def test_new_name_folds_onto_the_base(self):
         self.no(add("readme.md"), "only after case folding", LINKS)
@@ -336,9 +402,43 @@ class Refusals(unittest.TestCase):
                   "GIT binary patch", "literal 0", "HcmV?d00001", ""), "full index")
 
     def test_binary_size_cap(self):
-        n = patch_check.MAX_BINARY // 2 + 1
+        # The declared size of a literal counts before anything is inflated.
+        n = patch_check.MAX_BINARY + 1
         self.no(P("diff --git a/x.bin b/x.bin", "new file mode 100644", FULL, "GIT binary patch",
-                  "literal %d" % n, "HcmV?d00001", "", "literal %d" % n, "HcmV?d00001", ""), "binary output")
+                  "literal %d" % n, "HcmV?d00001", "", "literal 0", "HcmV?d00001", ""), "binary output")
+        # Both blocks count: 60 + 60 over a cap of 100.
+        body = bytes(range(60))
+        with SmallCap(100):
+            self.assertIsNone(refused(binary("literal", 60, body)))
+            self.no(binary("literal", 60, body, reverse=["literal 60"] + b85_lines(body) + [""]), "binary output")
+
+    def test_binary_literal_of_a_wrong_size(self):
+        body = bytes(range(200))
+        self.no(binary("literal", 199, body), "declared size")
+        self.no(binary("literal", 201, body), "declared size")
+        self.no(binary("literal", 0, body), "declared size")
+
+    def test_binary_data_that_does_not_inflate(self):
+        self.no(binary("literal", 7, b"notzlib", deflate=False), "does not inflate")
+        whole = zlib.compress(bytes(range(100)))
+        self.no(binary("literal", 100, whole[:-6], deflate=False), "does not inflate")      # cut short
+        self.no(binary("literal", 100, whole + b"junk", deflate=False), "declared size")    # text after it
+        self.no(binary("literal", 3, b"abc", reverse=["literal 0", "H~~~~~00001", ""]), "does not decode")
+
+    def test_binary_delta_target_counts(self):
+        delta = bytes([10, 0xAC, 0x02]) + b"ops"          # source 10, target 300; 6 bytes of delta
+        with SmallCap(299):
+            self.no(binary("delta", len(delta), delta), "binary output")
+        with SmallCap(300):
+            self.assertIsNone(refused(binary("delta", len(delta), delta)))
+        self.no(binary("delta", len(delta) + 1, delta), "declared size")
+        self.no(binary("delta", 1, bytes([0x80])), "bad header")
+        self.no(binary("delta", 2, bytes([5, 0x81])), "bad header")
+        self.no(binary("delta", patch_check.MAX_BINARY + 1, delta), "binary delta over")
+
+    def test_reverse_block_is_checked_too(self):
+        body = bytes(range(50))
+        self.no(binary("literal", 50, body, reverse=["literal 49"] + b85_lines(body) + [""]), "declared size")
 
     def test_too_many_files(self):
         many = b"".join(add("f%d.txt" % k) for k in range(patch_check.MAX_FILES + 1))
@@ -503,6 +603,58 @@ class GitApply(unittest.TestCase):
         for data in (rename("ln", "ln2"), copy("ln", "ln3"), add("ln/x.go")):
             with self.assertRaises(patch_check.Refused):
                 patch_check.check_bytes(data, base=patch_check.read_base_tree(t))
+
+    def commit_blob(self, name, data):
+        with open(os.path.join(self.repo, name), "wb") as f:
+            f.write(data)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "add " + name)
+        self.base = self.git("rev-parse", "HEAD").stdout.strip().decode()
+
+    def test_a_modified_binary_gives_a_delta_whose_target_counts(self):
+        rng = random.Random(7)
+        body = bytes(rng.getrandbits(8) for _ in range(4096))
+        self.commit_blob("blob.bin", body)
+        with open(os.path.join(self.repo, "blob.bin"), "wb") as f:
+            f.write(body[:2000] + b"changed in the middle" + body[2021:])
+        patch = self.patch_of_changes()
+        self.assertIn(b"GIT binary patch", patch)
+        self.assertEqual(patch.count(NL + b"delta "), 2, patch[:400])   # forward and reverse are deltas
+        self.check_and_apply(patch)
+        # The deltas are small, their target is 4096 bytes: a cap of 4095 refuses, 2 * 4096 passes.
+        t = self.git("ls-tree", "-r", "-z", self.base).stdout
+        with SmallCap(4095):
+            with self.assertRaises(patch_check.Refused) as cm:
+                patch_check.check_bytes(patch, base=patch_check.read_base_tree(t))
+            self.assertIn("binary output", str(cm.exception))
+        with SmallCap(2 * 4096):
+            patch_check.check_bytes(patch, base=patch_check.read_base_tree(t))
+
+    def test_a_literal_with_a_wrong_size(self):
+        with open(os.path.join(self.repo, "img.bin"), "wb") as f:
+            f.write(bytes(range(256)) * 4)
+        patch = self.patch_of_changes()
+        self.assertIn(b"literal 1024" + NL, patch)
+        t = self.git("ls-tree", "-r", "-z", self.base).stdout
+        for wrong in (b"literal 1023", b"literal 1025"):
+            with self.assertRaises(patch_check.Refused) as cm:
+                patch_check.check_bytes(patch.replace(b"literal 1024", wrong, 1),
+                                        base=patch_check.read_base_tree(t))
+            self.assertIn("declared size", str(cm.exception))
+
+    def test_a_base_link_hit_only_by_case(self):
+        with open(os.path.join(self.repo, "b.txt"), "w") as f:
+            f.write("two" + chr(10))
+        patch = self.patch_of_changes()                      # git's own edit of b.txt
+        self.assertIn(b"diff --git a/b.txt b/b.txt", patch)
+        blob = self.git("hash-object", "-w", "--stdin", input=b"pkg").stdout.strip().decode()
+        self.git("rm", "-q", "--cached", "b.txt")
+        self.git("update-index", "--add", "--cacheinfo", "120000,%s,B.TXT" % blob)
+        self.git("commit", "-qm", "a link B.TXT in place of b.txt")
+        t = self.git("ls-tree", "-r", "-z", "HEAD").stdout
+        with self.assertRaises(patch_check.Refused) as cm:
+            patch_check.check_bytes(patch, base=patch_check.read_base_tree(t))
+        self.assertIn("only after case folding", str(cm.exception))
 
 
 if __name__ == "__main__":
