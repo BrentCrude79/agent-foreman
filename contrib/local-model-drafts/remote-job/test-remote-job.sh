@@ -381,7 +381,7 @@ export DRAFTS_REMOTE_JOB_PYTHON=$PY
 R0=$T0/repo
 mkdir -p "$R0/pkg"
 tg -C "$R0" init -q
-tg -C "$R0" config user.email t@example.invalid; tg -C "$R0" config user.name t; tg -C "$R0" config core.autocrlf false
+tg -C "$R0" config user.email t@invalid; tg -C "$R0" config user.name t; tg -C "$R0" config core.autocrlf false
 echo 'package pkg' > "$R0/pkg/a.go"
 echo 'old line' > "$R0/b.txt"
 echo '/.claude/' > "$R0/.gitignore"
