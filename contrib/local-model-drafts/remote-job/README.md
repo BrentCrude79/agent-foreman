@@ -132,7 +132,7 @@ In `drafts-lib.sh`, `fq_run_job`, right before the `powershell.exe -NoProfile -F
 ```bash
   # A remote job (remote-job/README.md): the whole job runs on DRAFTS_REMOTE_JOB_HOST, with the same arguments.
   if [ -n "${DRAFTS_REMOTE_JOB_HOST:-}" ]; then
-    REPO="$REPO" bash "$T/remote-job/remote-job.sh" "$WT" "$B\\$brief" "$base" "$turns" "${extra[@]}" > "$out" 2>&1
+    REPO="$REPO" bash "$T/remote-job/remote-job.sh" "$WT" "$B\\$brief" "$base" "$turns" ${extra[@]+"${extra[@]}"} > "$out" 2>&1
     return $?
   fi
 ```
