@@ -140,9 +140,13 @@ function Get-ProcessMatch([int]$id, [long]$ticks) {
     return 'other'
   } catch { return 'unknown' }
 }
+# Alive: the same process. In poll and stop, a process whose start time cannot be read ('unknown') counts as
+# alive too: a poll never takes it for an end, and a stop never says it is gone.
 function Test-Alive($rec) {
   if (-not $rec) { return $false }
-  return ((Get-ProcessMatch $rec.Id $rec.Ticks) -eq 'same')
+  $m = Get-ProcessMatch $rec.Id $rec.Ticks
+  if ($m -eq 'same') { return $true }
+  return ($m -eq 'unknown' -and ($Verb -ceq 'poll' -or $Verb -ceq 'stop'))
 }
 
 function New-Hex([int]$bytes) {
@@ -281,9 +285,10 @@ function Get-KitSum([string]$dir) {
 #   running   its recorded launcher is alive (also when done is there, after a grace of $grace seconds)
 #   done      done is a plain file and the recorded launcher is not alive (Code: its text, or BAD)
 #   dead      the launcher is gone with no done; or no pid file 120 s after the start marker
-#   starting  no pid file yet, the start marker is under 120 s old
+#   starting  no pid file yet, the start marker is under 120 s old (Future: it is later than now, by at most 5 minutes)
 #   none      no pid, no done, no start marker
-#   bad       the pid, done or start.marker file is unreadable, malformed or oversized (Why)
+#   bad       the pid, done or start.marker file is unreadable, malformed or oversized, or the marker is more than
+#             5 minutes in the future (Why)
 function Get-JobState([string]$d, [int]$grace) {
   $now = [DateTime]::UtcNow
   $pf = Read-SmallFile (Join-Path $d 'pid') 64
@@ -311,27 +316,33 @@ function Get-JobState([string]$d, [int]$grace) {
   $st = $null
   if ($mf.State -eq 'ok') { $st = ConvertFrom-TicksText $mf.Text $now }
   if (-not $st) { return @{ State = 'bad'; Why = 'the start marker is malformed' } }
-  if (($now - $st).TotalSeconds -lt 120) { return @{ State = 'starting'; Why = '' } }
+  if ($st -gt $now.AddMinutes(5)) { return @{ State = 'bad'; Why = 'the start marker is more than 5 minutes in the future' } }
+  if (($now - $st).TotalSeconds -lt 120) { return @{ State = 'starting'; Why = ''; Future = ($st -gt $now) } }
   return @{ State = 'dead'; Why = '' }
 }
 
 # Busy: running or starting. A bad value counts as busy only for the job's own folder ($own); elsewhere it is
-# noted and ignored.
-function Test-Busy([string]$d, [bool]$own) {
+# noted and ignored. $old (prep's take-over of a lock over 2 hours old only): a bad state, or starting with a start
+# marker in the future, is not busy either.
+function Test-Busy([string]$d, [bool]$own, [bool]$old = $false) {
   $s = Get-JobState $d 10
-  if ($s.State -eq 'running' -or $s.State -eq 'starting') { return $true }
+  if ($s.State -eq 'running') { return $true }
+  if ($s.State -eq 'starting') {
+    if ($old -and $s.Future) { Info ('ignored the job folder ' + (Split-Path -Leaf $d) + ': its start marker is in the future'); return $false }
+    return $true
+  }
   if ($s.State -eq 'bad') {
-    if ($own) { return $true }
+    if ($own -and -not $old) { return $true }
     Info ('ignored the job folder ' + (Split-Path -Leaf $d) + ': ' + $s.Why)
   }
   return $false
 }
-# The name of a busy job folder under $jobsDir, or ''. $own: the name whose folder is being reused.
-function Get-Busy([string]$jobsDir, [string]$own) {
+# The name of a busy job folder under $jobsDir, or ''. $own: the name whose folder is being reused. $old: as above.
+function Get-Busy([string]$jobsDir, [string]$own, [bool]$old = $false) {
   if ((Test-RealDir $jobsDir) -ne 'ok') { return '' }
   foreach ($d in @(Get-ChildItem -LiteralPath $jobsDir -Directory -Force -ErrorAction SilentlyContinue)) {
     if (Test-Reparse $d) { Info ('ignored a link in the jobs folder: ' + $d.Name); continue }
-    if (Test-Busy $d.FullName ($d.Name -ceq $own)) { return $d.Name }
+    if (Test-Busy $d.FullName ($d.Name -ceq $own) $old) { return $d.Name }
   }
   return ''
 }
@@ -496,9 +507,17 @@ function Assert-Repo {
   if ((Test-RealDir $g) -ne 'ok') { Fail 'repo/.git is not a real folder' }
   if ((Get-ItemOrNull (Join-Path $g 'commondir')) -or (Test-Path -LiteralPath (Join-Path $g 'commondir'))) { Fail 'repo/.git has a commondir file' }
 }
+# The lock's last write is set to now when it is this run's, so a long sync or collect is never taken for a stale
+# lock (2 hours). Its content is never changed; a failure here is not an error.
+function Touch-Lock {
+  $l = Read-Lock $lockf
+  if ($l.State -ne 'ok' -or $l.Name -cne $Name -or $l.Token -cne $Token) { return }
+  try { [IO.File]::SetLastWriteTimeUtc($lockf, [DateTime]::UtcNow) } catch { }
+}
 function Assert-Lock {
   $l = Read-Lock $lockf
   if ($l.State -ne 'ok' -or $l.Name -cne $Name -or $l.Token -cne $Token) { Fail 'the remote lock is not this run''s' }
+  Touch-Lock
 }
 
 # git with no hooks and no fsmonitor; output (stdout and stderr) as text, exit code in $script:GitRc.
@@ -608,24 +627,81 @@ function Set-NoFilter {
   Write-New $af "* -filter`n"
 }
 
-# The patch the run named in its log, before the first "---" line (the model's text comes after it): the last
-# "Patch: " line there, or $null.
+# The patch the run named in its log, before the first "---" line (the model's text comes after it):
+# @{ State = 'named' (Path: the last "Patch: " line there) | 'none' | 'lost' (Why) }. 'none' needs the console read
+# to its first "---" (or its end) with no Patch: line and no line that says the work changed ("changes: True" in
+# an Outcome line) or that no patch could be made (the runner's .git warning). Anything else is 'lost'.
 function Get-NamedPatch {
   $c = Join-Path $jd 'console.txt'
   $it = Get-ItemOrNull $c
-  if (-not $it -or $it.PSIsContainer -or (Test-Reparse $it)) { return $null }
+  if (-not $it) { return @{ State = 'lost'; Why = 'the console is missing' } }
+  if ($it.PSIsContainer -or (Test-Reparse $it)) { return @{ State = 'lost'; Why = 'the console is not a plain file' } }
   $named = $null
+  $whole = $false
+  $changed = $false
   try {
     $rd = Open-Reader $it.FullName
     try {
       for ($i = 0; $i -lt 5000; $i++) {
         $l = $rd.ReadLine()
-        if ($null -eq $l -or $l -ceq '---') { break }
-        if ($l.Length -le 2000 -and $l -cmatch '^Patch: (.+)\z') { $named = $Matches[1].Trim() }
+        if ($null -eq $l -or $l -ceq '---') { $whole = $true; break }
+        if ($l.StartsWith('Patch: ', [StringComparison]::Ordinal)) {
+          if ($l.Length -gt 2000) { return @{ State = 'lost'; Why = 'a Patch line in the console is too long' } }
+          $named = $l.Substring(7).Trim()
+        }
+        elseif ($l -cmatch '^Outcome: .*changes: True' -or $l -cmatch '^Warning: the worktree''s \.git changed') { $changed = $true }
       }
     } finally { $rd.Close() }
-  } catch { return $null }
-  return $named
+  } catch { return @{ State = 'lost'; Why = 'the console cannot be read' } }
+  if (-not $whole) { return @{ State = 'lost'; Why = 'the console was not read to its first --- line (over 5000 lines)' } }
+  if ($null -ne $named) { return @{ State = 'named'; Path = $named } }
+  if ($changed) { return @{ State = 'lost'; Why = 'the console says the work changed but names no patch' } }
+  return @{ State = 'none' }
+}
+# The bytes of the blobs staged in the worktree that differ from the base (git diff --cached --raw against the
+# base, then their sizes from one git cat-file --batch-check process), or -1 when that cannot be read.
+function Get-StagedSize {
+  $raw = G -C $wt diff --cached --raw --no-abbrev --no-renames --no-color $Sha
+  if ($script:GitRc -ne 0) { return -1 }
+  $ids = New-Object System.Collections.Generic.List[string]
+  foreach ($r in @($raw)) {
+    if ($r -cmatch '^:[0-7]{6} [0-7]{6} [0-9a-f]{40,64} ([0-9a-f]{40,64}) [A-Z]') {
+      if ($Matches[1] -cnotmatch '^0+\z') { $ids.Add($Matches[1]) }
+    }
+  }
+  if ($ids.Count -eq 0) { return 0 }
+  $out = ''
+  try {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'git'
+    $psi.Arguments = '-c core.hooksPath=/dev/null -c core.fsmonitor=false -C "' + $wt + '" cat-file --batch-check'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    # Both outputs are read while the ids are written, so neither pipe can fill up and stop git.
+    $ro = $p.StandardOutput.ReadToEndAsync()
+    $re = $p.StandardError.ReadToEndAsync()
+    $p.StandardInput.NewLine = "`n"
+    foreach ($id in $ids) { $p.StandardInput.WriteLine($id) }
+    $p.StandardInput.Close()
+    $p.WaitForExit()
+    $out = $ro.Result
+    $null = $re.Result
+    if ($p.ExitCode -ne 0) { return -1 }
+  } catch { return -1 }
+  [long]$sum = 0
+  $n = 0
+  foreach ($l in ($out -split "`n")) {
+    if ($l -eq '') { continue }
+    if ($l -cnotmatch '^[0-9a-f]{40,64} blob ([0-9]{1,15})\r?\z') { return -1 }
+    $sum += [long]$Matches[1]
+    $n++
+  }
+  if ($n -ne $ids.Count) { return -1 }
+  return $sum
 }
 # Into the transfer folder as job.patch: 'ok', 'NONE' (an empty patch: no work) or 'LOST <why>'.
 function Take-Patch([string]$src) {
@@ -643,6 +719,9 @@ function Offer([string]$fn) {
 # ---------- the verbs ----------
 switch -CaseSensitive ($Verb) {
   'prep' {
+    # The deepest path this kit names: a capped-run mark in a transfer folder of the job folder.
+    $deep = Join-Path $jobs ("$Name\out-0123456789abcdef\run-$Name-20250101-000000-capped.json")
+    if ($deep.Length -gt 240) { Fail "the root and job name are too long: the deepest path would be $($deep.Length) characters (at most 240)" }
     Assert-Mark
     Assert-Layout @()
     try {
@@ -650,17 +729,22 @@ switch -CaseSensitive ($Verb) {
     } catch { Fail ('could not make the folders: ' + $_.Exception.Message) }
     foreach ($d in @($jobs, $state, $kept)) { if ((Test-RealDir $d) -ne 'ok') { Fail ('not a real folder: ' + (Rel $d)) } }
     $l = Read-Lock $lockf
+    # Taken over: a lock over 2 hours old whose job has no live process. Then (only then) a job folder whose state
+    # is bad, or starting with a start marker in the future, is not live: a lock could otherwise never be freed.
+    $tookOver = $false
     if ($l.State -ne 'none' -and -not ($l.State -eq 'ok' -and $l.Name -ceq $Name -and $l.Token -ceq $Token)) {
       $who = $l.Name
+      $old = ($l.Age -ge 7200)
       $live = $false
-      if ($who) { if ((Test-RealDir (Join-Path $jobs $who)) -eq 'ok') { $live = Test-Busy (Join-Path $jobs $who) $true } }
-      else { $live = [bool](Get-Busy $jobs '') }
-      if ($live -or $l.Age -lt 7200) { "RJ-PREP BUSY $(if ($who) { $who } else { 'unknown' }) (holds the lock)"; exit 0 }
+      if ($who) { if ((Test-RealDir (Join-Path $jobs $who)) -eq 'ok') { $live = Test-Busy (Join-Path $jobs $who) $true $old } }
+      else { $live = [bool](Get-Busy $jobs '' $old) }
+      if ($live -or -not $old) { "RJ-PREP BUSY $(if ($who) { $who } else { 'unknown' }) (holds the lock)"; exit 0 }
       try { Remove-Checked $lockf } catch { Fail 'could not take over a stale lock' }
       Info ("took over a stale lock of job $(if ($who) { $who } else { 'unknown' }): no live process, $([int]($l.Age / 3600)) hours old")
+      $tookOver = $true
       $l = Read-Lock $lockf
     }
-    $b = Get-Busy $jobs $Name
+    $b = Get-Busy $jobs $Name $tookOver
     if ($b) { "RJ-PREP BUSY $b"; exit 0 }
     if ($l.State -eq 'none') {
       try { New-FileBytes $lockf ([Text.Encoding]::ASCII.GetBytes("$Name $Token")) } catch { 'RJ-PREP BUSY unknown (the lock was taken meanwhile)'; exit 0 }
@@ -671,7 +755,7 @@ switch -CaseSensitive ($Verb) {
     try {
       if (Get-ItemOrNull $jd) { Move-Item -LiteralPath $jd -Destination (Join-Path $kept "$Name-$stamp-$sfx-job") -ErrorAction Stop }
       if (Get-ItemOrNull $wt) { Move-Item -LiteralPath $wt -Destination (Join-Path $kept "$Name-$stamp-$sfx-worktree") -ErrorAction Stop }
-    } catch { Fail ('could not move the old job aside: ' + $_.Exception.Message) }
+    } catch { Fail ('could not move the old job aside (a process may still use it): ' + $_.Exception.Message) }
     if ((Test-RealDir (Join-Path $repo '.git')) -eq 'missing') {
       try { if ((Test-RealDir $repo) -eq 'missing') { [void][IO.Directory]::CreateDirectory($repo) } } catch { Fail 'could not make repo' }
       $null = G init -q $repo
@@ -693,6 +777,7 @@ switch -CaseSensitive ($Verb) {
   }
   'has' {
     Assert-Layout @()
+    Touch-Lock
     if ((Test-RealDir (Join-Path $repo '.git')) -ne 'ok') { 'RJ-HAS none'; exit 0 }
     Assert-Repo
     if (Test-Complete) { 'RJ-HAS commit' } else { 'RJ-HAS none' }
@@ -715,10 +800,12 @@ switch -CaseSensitive ($Verb) {
     if ($ok) { $null = G -C $repo update-ref "$refBase/done/$Sha" $Sha; $ok = ($script:GitRc -eq 0) }
     $null = G -C $repo update-ref -d "$refBase/incoming/$Name"
     try { Remove-Tree $bf } catch { }
-    if ($frc -ne 0) { Fail ("$o") }
+    # git's own words are never passed on: they hold the token (the bundle's ref name).
+    if ($frc -ne 0) { Fail 'git could not fetch the bundle' }
     if (-not $ok) { Fail 'the base is not complete in the repository after the fetch' }
     $v = G -C $repo rev-parse -q --verify "$refBase/done/$Sha"
     if ("$v".Trim() -cne $Sha) { Fail 'the done ref is not there' }
+    Touch-Lock
     'RJ-FETCH OK'
     exit 0
   }
@@ -749,11 +836,18 @@ switch -CaseSensitive ($Verb) {
       "& ([scriptblock]::Create(`$t)) -Verb run -Root '$Root' -Name '$Name' -Sha '$Sha' -Turns $Turns -Flags '$Flags' " +
       "-Token '$Token' -KitSum '$KitSum' -ScriptHash '$ScriptHash'"
     $cl = "`"$psExe`" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($boot))
+    # No launcher (or one ended before it wrote its pid): the start marker goes, so the job folder is not
+    # 'starting' and release works at once.
+    $markerf = Join-Path $jd 'start.marker'
     $res = $null
     try {
       $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cl; CurrentDirectory = $R } -ErrorAction Stop
-    } catch { Fail $_.Exception.Message }
-    if ($res.ReturnValue -ne 0) { Fail "create returned $($res.ReturnValue)" }
+    } catch {
+      $msg = $_.Exception.Message
+      try { Remove-Checked $markerf } catch { }
+      Fail $msg
+    }
+    if ($res.ReturnValue -ne 0) { try { Remove-Checked $markerf } catch { }; Fail "create returned $($res.ReturnValue)" }
     $lid = [int]$res.ProcessId
     for ($i = 0; $i -lt 120; $i++) {
       $pf = Read-SmallFile (Join-Path $jd 'pid') 64
@@ -763,8 +857,18 @@ switch -CaseSensitive ($Verb) {
       }
       Start-Sleep -Milliseconds 500
     }
+    $gone = $true
     $lp = Get-Process -Id $lid -ErrorAction SilentlyContinue
-    if ($lp) { try { if ($lp.StartTime.ToUniversalTime() -ge $t0) { Stop-Process -Id $lid -Force -ErrorAction SilentlyContinue } } catch { } }
+    if ($lp) {
+      try {
+        if ($lp.StartTime.ToUniversalTime() -ge $t0) {
+          Stop-Process -Id $lid -Force -ErrorAction SilentlyContinue
+          for ($i = 0; $i -lt 20 -and (Get-Process -Id $lid -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+          $gone = -not (Get-Process -Id $lid -ErrorAction SilentlyContinue)
+        }
+      } catch { $gone = $false }
+    }
+    if ($gone -and (Read-SmallFile (Join-Path $jd 'pid') 64).State -eq 'none') { try { Remove-Checked $markerf } catch { } }
     Fail 'the launcher wrote no pid file within 60 seconds'
   }
   'run' {
@@ -804,6 +908,7 @@ switch -CaseSensitive ($Verb) {
   }
   'poll' {
     Assert-Layout @()
+    Touch-Lock
     if ((Test-RealDir $jd) -eq 'missing') { 'RJ-STATE NONE'; exit 0 }
     $s = Get-JobState $jd 10
     if ($s.State -eq 'done') { "RJ-STATE DONE $($s.Code)" }
@@ -816,9 +921,12 @@ switch -CaseSensitive ($Verb) {
   }
   'stop' {
     Assert-Layout @()
+    Touch-Lock
     $pf = Read-SmallFile (Join-Path $jd 'pid') 64
     if ($pf.State -eq 'none') {
-      if ((Get-JobState $jd 0).State -eq 'starting') { 'RJ-STOP FAIL 1 alive (the launcher has not written its pid file yet)'; exit 0 }
+      $js = Get-JobState $jd 0
+      if ($js.State -eq 'starting') { 'RJ-STOP FAIL 1 alive (the launcher has not written its pid file yet)'; exit 0 }
+      if ($js.State -eq 'bad') { 'RJ-STOP FAIL 1 alive (' + (Clean-Text $js.Why) + ')'; exit 0 }
       'RJ-STOP OK 0'
       exit 0
     }
@@ -851,10 +959,13 @@ switch -CaseSensitive ($Verb) {
     $since = $null
     $mk = Read-SmallFile (Join-Path $jd 'start.marker') 64
     if ($mk.State -eq 'ok') { $since = ConvertFrom-TicksText $mk.Text ([DateTime]::UtcNow) }
-    $patch = 'NONE'
+    # LOST unless there is positive evidence of no work (NONE) or a patch was taken ('ok').
+    $patch = 'LOST the job''s work could not be read'
     if ($Salvage) {
       # Whatever the worktree holds now, staged and diffed against the base, as run-model-task.ps1 does at its end.
-      if (Get-ItemOrNull $wt) {
+      if (-not (Get-ItemOrNull $wt)) {
+        if (Test-Path -LiteralPath $wt) { $patch = 'LOST the worktree cannot be read' } else { $patch = 'LOST there is no worktree to salvage' }
+      } else {
         if ((Test-RealDir $wt) -ne 'ok') { $patch = 'LOST the worktree is not a real folder' }
         elseif (-not (Test-GitFile)) { $patch = 'LOST the worktree''s .git is not the file git wrote' }
         else {
@@ -865,16 +976,24 @@ switch -CaseSensitive ($Verb) {
             $null = G -C $wt add -A
             if ($script:GitRc -ne 0) { $patch = 'LOST git add failed in the worktree' }
             else {
-              $null = G -C $wt diff --cached --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "--output=$sp" $Sha
-              if ($script:GitRc -ne 0) { $patch = 'LOST the salvage diff failed' } else { $patch = Take-Patch $sp }
+              $big = Get-StagedSize
+              if ($big -lt 0) { $patch = 'LOST the size of the salvage could not be read' }
+              elseif ($big -gt 104857600) { $patch = 'LOST the salvage is over the size limit' }
+              else {
+                $null = G -C $wt diff --cached --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ "--output=$sp" $Sha
+                if ($script:GitRc -ne 0) { $patch = 'LOST the salvage diff failed' } else { $patch = Take-Patch $sp }
+              }
             }
           }
           try { Remove-Tree $sp } catch { }
         }
       }
     } else {
-      $named = Get-NamedPatch
-      if ($null -ne $named) {
+      $np = Get-NamedPatch
+      if ($np.State -eq 'none') { $patch = 'NONE' }
+      elseif ($np.State -eq 'lost') { $patch = 'LOST ' + $np.Why }
+      else {
+        $named = $np.Path
         $full = $null
         try {
           $full = [IO.Path]::GetFullPath($named)
@@ -924,6 +1043,7 @@ switch -CaseSensitive ($Verb) {
         }
       }
     }
+    Touch-Lock
     'RJ-COLLECT OK'
     exit 0
   }
@@ -978,21 +1098,31 @@ switch -CaseSensitive ($Verb) {
     if (-not $KitDir) { Fail 'no new kit folder named' }
     $nk = Join-Path $R $KitDir
     Assert-Layout @($nk)
-    if ((Read-Lock $lockf).State -ne 'none') { 'RJ-DEPLOY BUSY a job holds the lock'; exit 0 }
+    # The same lock as a job (CreateNew; name deploy, the caller's token), taken before the busy check and held
+    # to the end: no job can start while the kit is swapped. Fail removes it; every other way out below does too.
+    try { if ((Test-RealDir $jobs) -eq 'missing') { [void][IO.Directory]::CreateDirectory($jobs) } } catch { }
+    if ((Test-RealDir $jobs) -ne 'ok') { Fail 'the jobs folder is missing or not a real folder' }
+    try { New-FileBytes $lockf ([Text.Encoding]::ASCII.GetBytes("deploy $Token")) }
+    catch {
+      if ((Get-ItemOrNull $lockf) -or (Test-Path -LiteralPath $lockf)) { 'RJ-DEPLOY BUSY a job holds the lock'; exit 0 }
+      Fail 'could not take the lock'
+    }
+    $script:LockTaken = $true
     $b = Get-Busy $jobs ''
-    if ($b) { "RJ-DEPLOY BUSY $b"; exit 0 }
+    if ($b) { try { Remove-Checked $lockf } catch { }; "RJ-DEPLOY BUSY $b"; exit 0 }
     $ks = Get-KitSum $nk
     if ($ks.Sum -cne $KitSum) { Fail ('the new kit differs from this one ' + $ks.Reason) }
     try {
+      # What is in the new kit under these names goes first, even when there is nothing to copy.
+      Remove-Checked (Join-Path $nk 'drafts.env')
+      Remove-Checked (Join-Path $nk 'gate.log')
       $src = Join-Path $R 'drafts.env'
       if (Get-ItemOrNull $src) {
-        Remove-Checked (Join-Path $nk 'drafts.env')
         $why = Copy-Out $src (Join-Path $nk 'drafts.env') 1048576
         if ($why) { throw ('drafts.env in the root: ' + $why) }
       }
       $gsrc = Join-Path $kitHome 'gate.log'
       if (Get-ItemOrNull $gsrc) {
-        Remove-Checked (Join-Path $nk 'gate.log')
         $why = Copy-Out $gsrc (Join-Path $nk 'gate.log') 1073741824
         if ($why) { throw ('the kit''s gate.log: ' + $why) }
       }
@@ -1017,6 +1147,8 @@ switch -CaseSensitive ($Verb) {
       if (Get-ItemOrNull $old) { 'RJ-DEPLOY WARN the old kit could not be removed: ' + (Split-Path -Leaf $old) + ' (it may hold a copy of drafts.env)' }
     }
     if (-not (Get-ItemOrNull (Join-Path $kitHome 'drafts.env'))) { 'RJ-DEPLOY NOTE no drafts.env in the root: write <root>/drafts.env (README.md)' }
+    $script:LockTaken = $false
+    try { Remove-Checked $lockf } catch { 'RJ-DEPLOY WARN the lock jobs/active.lock could not be removed; jobs wait for it (at most 2 hours)' }
     'RJ-DEPLOY OK'
     exit 0
   }
