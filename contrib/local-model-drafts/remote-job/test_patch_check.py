@@ -439,7 +439,7 @@ class GitApply(unittest.TestCase):
     """Real patches from git, checked against the real base tree, applied with git apply."""
 
     def git(self, *args, **kw):
-        cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "user.email=t@example.invalid",
+        cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-c", "user.email=t@invalid",
                "-c", "user.name=t", "-C", self.repo] + list(args)
         return subprocess.run(cmd, capture_output=True, check=kw.get("check", True), input=kw.get("input"))
 
