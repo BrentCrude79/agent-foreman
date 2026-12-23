@@ -16,8 +16,8 @@ bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
 export DRAFTS_ENV="$S/none.env"; : > "$DRAFTS_ENV"
 # Functions under test, taken from the runner and the lib as written.
 eval "$(sed -n '/^fq_commit_draft() {/,/^}/p; /^fq_save_cutoff() {/,/^}/p; /^fq_continue() {/,/^}/p; /^defer_for_game() {/,/^}/p; /^run_one() {/,/^}/p; /^gate_check() {/,/^}/p; /^cont_max_value() {/,/^}/p' "$RUNNER")"
-eval "$(sed -n '/^fq_git() {/p; /^fq_wt_git_ok() {/,/^}/p; /^fq_cleanup_wt() {/,/^}/p; /^fq_has_changes() {/,/^}/p; /^fq_review_ok() {/,/^}/p; /^fq_hunt_checks() {/,/^}/p; /^fq_grade_fixtest() {/,/^}/p' "$LIB")"
-type fq_commit_draft fq_save_cutoff fq_continue defer_for_game run_one gate_check cont_max_value fq_cleanup_wt fq_review_ok fq_has_changes fq_hunt_checks fq_grade_fixtest > /dev/null 2>&1 || { echo "FAIL: a function under test was not found"; exit 1; }
+eval "$(sed -n '/^fq_git() {/p; /^fq_wt_git_ok() {/,/^}/p; /^fq_cleanup_wt() {/,/^}/p; /^fq_has_changes() {/,/^}/p; /^fq_review_ok() {/,/^}/p; /^fq_hunt_checks() {/,/^}/p; /^fq_grade_fixtest() {/,/^}/p; /^fq_verdict() {/,/^}/p; /^fq_grade_wait() {/,/^}/p' "$LIB")"
+type fq_commit_draft fq_save_cutoff fq_continue defer_for_game run_one gate_check cont_max_value fq_cleanup_wt fq_review_ok fq_has_changes fq_hunt_checks fq_grade_fixtest fq_verdict fq_grade_wait > /dev/null 2>&1 || { echo "FAIL: a function under test was not found"; exit 1; }
 REPO=$S/repo; ST=$S/st; QROOT=$S/q; BDIR=$S/b; T=$S/tools; LOGFILE=$S/unit.log; RUNS=$S/runs
 # Variables the functions above read (the runner sets them at its top; this file runs under set -u).
 DEFAULT_REPO=main; AGENT=main; RETRY=0; EMPTY=0; STOPNOW=0; CONT_MAX=3; DRY=0; GATE_GAME=0
