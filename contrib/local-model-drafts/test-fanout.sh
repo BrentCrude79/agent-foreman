@@ -12,12 +12,18 @@ REALPY=$(command -v "$PY" 2>/dev/null || true)
 [ -n "$REALPY" ] || { echo "test-fanout: no Python 3 (set DRAFTS_PYTHON)"; exit 2; }
 S=$(mktemp -d); S=$(cd "$S" && pwd -P); trap 'chmod -R u+rwx "$S" 2>/dev/null; rm -rf "$S"' EXIT
 BASH_BIN=bash; [ -x /bin/bash ] && BASH_BIN=/bin/bash
-pass=0; fail=0
+pass=0; fail=0; skipped=0
 ok() { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
+skipcase() { skipped=$((skipped + 1)); echo "SKIP: $*"; }   # a case this machine cannot run: never counted as a pass
+# the file must exist, and must not hold the pattern (a missing file is a failure, not a pass)
+nolines() {  # file pattern message
+  if [ ! -f "$1" ]; then bad "$3 (the file $1 does not exist)"; elif grep -q -- "$2" "$1"; then bad "$3"; else ok; fi
+}
 export DRAFTS_ENV="$S/none.env"; : > "$DRAFTS_ENV"
 export DRAFTS_PYTHON=$REALPY
-unset DRAFTS_AGENTS DRAFTS_FANOUT DRAFTS_FIRST DRAFTS_AGENT DRAFTS_TOPUP DRAFTS_QUIET_START DRAFTS_QUIET_END DRAFTS_REPORT_POINT DRAFTS_GATE_REPO
+unset DRAFTS_AGENTS DRAFTS_FANOUT DRAFTS_FANOUT_B DRAFTS_FANOUT_CLOUD_A DRAFTS_FIRST DRAFTS_AGENT DRAFTS_TOPUP DRAFTS_QUIET_START DRAFTS_QUIET_END \
+  DRAFTS_REPORT_POINT DRAFTS_REPORT_TURNS DRAFTS_PROGRESS DRAFTS_GATE_REPO DRAFTS_CHAIN_MAX DRAFTS_CONT_MAX DRAFTS_GATE DRAFTS_RUN DRAFTS_GRADE INJ INJ_AT INJ_RM
 export DRAFTS_HOME="$S/h" DRAFTS_ROOT="$S/q" DRAFTS_BRIEFS="$S/b" DRAFTS_REPOS="main=$S/repo other=$S/repo2"
 mkdir -p "$S/b" "$S/repo" "$S/repo2" "$S/q" "$S/cwd"
 TAB=$(printf '\t')
@@ -31,8 +37,9 @@ fo() {  # id [extra args]: a hunt fan-out of $S/targets.txt
   enq --prio 2 --kind hunt --id "$id" --brief b.md --base abcdef1 --turns 40 --targets "$S/targets.txt" "$@" > "$S/enq.out" 2>&1
 }
 njobs() { ls "$S/q/pending" 2>/dev/null | grep -c '\.job$'; }
-nothing() {  # no job, no fan-out brief, no group file
-  [ "$(njobs)" = 0 ] && ! ls "$S"/b/*-t[0-9][0-9].md > /dev/null 2>&1 && ! ls "$S"/h/groups/*.json > /dev/null 2>&1
+nothing() {  # no job (hidden files in pending/ included), no fan-out brief (hidden tmp files included), no group file or reservation
+  [ "$(njobs)" = 0 ] && [ -z "$(ls -A "$S/q/pending" 2>/dev/null)" ] && ! ls "$S"/b/*-t[0-9][0-9].md > /dev/null 2>&1 \
+    && [ -z "$(ls -A "$S/b" 2>/dev/null | grep -v '^b\.md$' | grep -v '^empty\.md$')" ] && [ -z "$(ls -A "$S/h/groups" 2>/dev/null)" ]
 }
 cleanall() { rm -rf "$S/q" "$S/h"; mkdir -p "$S/q"; rm -f "$S"/b/*-t[0-9][0-9].md; }
 jobfile() { ls "$S/q/pending"/*-"$1".job 2>/dev/null | head -1; }
@@ -81,7 +88,7 @@ cleanall; DRAFTS_FANOUT=areas fo g4; rc=$?
 [ $rc = 0 ] && [ "$(njobs)" = 3 ] && ok || bad "R11 areas: rc $rc, $(njobs) jobs: $(cat "$S/enq.out")"
 [ "$(cat "$(jobfile g4-t01)")" = "g4-t01 hunt g4-t01.md abcdef1 40 internal/a - - - -" ] && [ "$(cat "$(jobfile g4-t02)")" = "g4-t02 hunt g4-t02.md abcdef1 40 internal/b/z - - - -" ] && [ "$(cat "$(jobfile g4-t03)")" = "g4-t03 hunt g4-t03.md abcdef1 40 cmd/tool - - - -" ] && ok || bad "R11 areas job lines: $(cat "$S"/q/pending/*)"
 grep -q '^## Your targets (added by the enqueuer)$' "$S/b/g4-t01.md" && grep -q 'Package: internal/a/x, target: t one' "$S/b/g4-t01.md" && grep -q 'Package: internal/a/y, target: t two' "$S/b/g4-t01.md" && grep -q 'Cover only these targets. Other jobs cover the others.' "$S/b/g4-t01.md" && ok || bad "R11 areas: the shared brief: $(tail -8 "$S/b/g4-t01.md")"
-grep -q 't three' "$S/b/g4-t01.md" && bad "R11 areas: an unrelated area is in the shared job" || ok
+nolines "$S/b/g4-t01.md" 't three' "R11 areas: an unrelated area is in the shared job"
 grep -q '^## Your one target' "$S/b/g4-t02.md" && ok || bad "R11 areas: a single-target job has no one-target section"
 [ "$(gj g4 '[t["job"] for t in d["targets"]]')" = "['g4-t01', 'g4-t01', 'g4-t02', 'g4-t03']" ] && [ "$(gj g4 'd["fanout"]')" = areas ] && ok || bad "R11 areas group file: $(gj g4 '[t["job"] for t in d["targets"]]')"
 cleanall; DRAFTS_FANOUT=off fo g5; rc=$?
@@ -165,19 +172,130 @@ cleanall; fo g21; rc=$?; fo g21; rc2=$?
 cleanall; : > "$S/b/g22-t03.md"; fo g22; rc=$?
 [ $rc = 2 ] && grep -q 'brief g22-t03.md already exists' "$S/enq.out" && [ ! -e "$S/b/g22-t01.md" ] && [ ! -e "$S/b/g22-t02.md" ] && [ "$(njobs)" = 0 ] && [ ! -s "$S/b/g22-t03.md" ] && ! ls "$S"/h/groups/*.json > /dev/null 2>&1 && ok || bad "R10 an existing brief file was overwritten or not refused (rc $rc)"
 rm -f "$S/b/g22-t03.md"
-# a later write fails: everything written is removed again (the group file's temp name is a folder here)
-cleanall; mkdir -p "$S/h/groups/.g23.json.tmp"
-fo g23; rc=$?
-[ $rc = 2 ] && grep -q 'nothing was queued' "$S/enq.out" && ! ls "$S"/b/g23-t*.md > /dev/null 2>&1 && [ ! -e "$S/h/groups/g23.json" ] && [ "$(njobs)" = 0 ] && ok || bad "R10 a failed group write left files behind (rc $rc): $(cat "$S/enq.out"; ls "$S/b" "$S/h/groups")"
-# a job-file write fails (the pending folder is read-only); skipped where the permission does not stop us (root, Windows)
+# a job-file write fails (the pending folder is read-only); skipped (and counted as skipped) where the permission does not
+# stop us (root, Windows); the injected failures below cover the same rollback everywhere
 cleanall; mkdir -p "$S/q/pending" "$S/h"; chmod 555 "$S/q/pending"
 if ( : > "$S/q/pending/.probe" ) 2> /dev/null; then
-  rm -f "$S/q/pending/.probe"; chmod 755 "$S/q/pending"; echo "note: a read-only folder does not stop writes here; the job-write failure case is not exercised"; ok
+  rm -f "$S/q/pending/.probe"; chmod 755 "$S/q/pending"; skipcase "a read-only folder does not stop writes here; the read-only job-write failure case did not run"
 else
   fo g24; rc=$?
   chmod 755 "$S/q/pending"
-  [ $rc = 2 ] && grep -q 'nothing was queued' "$S/enq.out" && ! ls "$S"/b/g24-t*.md > /dev/null 2>&1 && ! ls "$S"/h/groups/*.json > /dev/null 2>&1 && [ "$(njobs)" = 0 ] && ok || bad "R10 a failed job write left briefs, a group file or jobs (rc $rc): $(cat "$S/enq.out")"
+  [ $rc = 2 ] && grep -q 'nothing was queued' "$S/enq.out" && nothing && ok || bad "R10 a failed job write left briefs, a group file, a reservation or jobs (rc $rc): $(cat "$S/enq.out")"
 fi
+
+# ---------- G1: the order, the reservation, the rollback (failures are injected into a copy of the enqueuer's os calls) ----------
+cat > "$S/inj.py" <<'EOF'
+# python -I inj.py PATH-TO-drafts_enqueue.py ARGS...  runs the enqueuer with one injected failure:
+#   INJ=fail      the INJ_AT-th rename into pending/ raises OSError
+#   INJ=interrupt the INJ_AT-th rename into pending/ raises KeyboardInterrupt
+#   INJ=claim     as fail, and the first job placed is moved to running/ at once (a runner claimed it)
+#   INJ=rmfail    as fail, and removing the file named INJ_RM fails (permission denied)
+import os, runpy, sys
+mode = os.environ["INJ"]
+at = int(os.environ.get("INJ_AT", "3"))
+pend = os.path.join(os.environ["DRAFTS_ROOT"], "pending")
+real_replace, real_remove = os.replace, os.remove
+count = [0]
+def rep(src, dst, *a, **k):
+    if os.path.dirname(dst) == pend:
+        count[0] += 1
+        if count[0] == at:
+            if mode == "interrupt":
+                raise KeyboardInterrupt()
+            raise OSError(5, "injected failure")
+        real_replace(src, dst)
+        if mode == "claim" and count[0] == 1:
+            real_replace(dst, os.path.join(os.environ["DRAFTS_ROOT"], "running", os.path.basename(dst)))
+        return
+    real_replace(src, dst, *a, **k)
+def rem(p, *a, **k):
+    if mode == "rmfail" and os.path.basename(p) == os.environ.get("INJ_RM"):
+        raise PermissionError(13, "injected denial")
+    real_remove(p, *a, **k)
+os.replace, os.remove = rep, rem
+sys.argv = ["drafts_enqueue.py"] + sys.argv[1:]
+runpy.run_path(os.environ["ENQ_PATH"], run_name="__main__")
+EOF
+inj() {  # mode at id: a hunt fan-out of $S/targets.txt with the failure injected
+  local mode=$1 at=$2 id=$3
+  INJ=$mode INJ_AT=$at ENQ_PATH="$HERE/drafts_enqueue.py" "$REALPY" -I "$S/inj.py" --prio 2 --kind hunt --id "$id" --brief b.md --base abcdef1 --turns 40 \
+    --targets "$S/targets.txt" > "$S/enq.out" 2>&1
+}
+tl "internal/a${TAB}one" "internal/a${TAB}two" "internal/b${TAB}three" "cmd/tool${TAB}four"
+cleanall; mkdir -p "$S/q/running"; inj fail 3 g40; rc=$?
+[ $rc = 2 ] && grep -q 'nothing was queued' "$S/enq.out" && nothing && ok || bad "G1 a rename failing after two jobs were placed: rc $rc, left: $(ls -A "$S/q/pending") $(ls -A "$S/h/groups" 2>&1) / $(cat "$S/enq.out")"
+cleanall; mkdir -p "$S/q/running"; inj interrupt 2 g41; rc=$?
+[ $rc = 2 ] && grep -q 'interrupted' "$S/enq.out" && nothing && ok || bad "G1 Ctrl-C after one job was placed: rc $rc, left: $(ls -A "$S/q/pending") $(ls -A "$S/h/groups" 2>&1) / $(cat "$S/enq.out")"
+# a runner claimed the first job before the failure: that job, its brief and the group file stay, and the message says so
+cleanall; mkdir -p "$S/q/running"; inj claim 3 g42; rc=$?
+[ $rc = 4 ] && grep -q 'g42-t01' "$S/enq.out" && grep -q 'jobs are queued' "$S/enq.out" && ! grep -q 'nothing was queued' "$S/enq.out" && ok || bad "G1 a claimed job: rc $rc: $(cat "$S/enq.out")"
+ls "$S/q/running"/*-g42-t01.job > /dev/null 2>&1 && ok || bad "G1 the claimed job is not in running/"
+[ -f "$S/b/g42-t01.md" ] && [ -f "$S/h/groups/g42.json" ] && ok || bad "G1 the claimed job's brief or the group file was removed under it"
+[ ! -e "$S/b/g42-t02.md" ] && [ ! -e "$S/b/g42-t03.md" ] && [ ! -e "$S/b/g42-t04.md" ] && [ -z "$(ls -A "$S/q/pending")" ] && ok || bad "G1 the other briefs or jobs were left: $(ls -A "$S/b" "$S/q/pending")"
+# a file that cannot be removed is listed, and the exit code says something is left behind
+cleanall; mkdir -p "$S/q/running"; INJ_RM=g43-t02.md inj rmfail 3 g43; rc=$?
+[ $rc = 4 ] && grep -q 'g43-t02.md' "$S/enq.out" && grep -q 'could not be removed' "$S/enq.out" && ok || bad "G1 an undeletable brief: rc $rc: $(cat "$S/enq.out")"
+[ -z "$(ls -A "$S/q/pending")" ] && ok || bad "G1 an undeletable brief left a job in pending/: $(ls -A "$S/q/pending")"
+# the reservation: a fresh groups/<id>.json.new refuses a second enqueue of the same id and is not touched
+cleanall; mkdir -p "$S/h/groups"; : > "$S/h/groups/g44.json.new"
+fo g44; rc=$?
+[ $rc = 2 ] && grep -q 'already being written' "$S/enq.out" && [ -f "$S/h/groups/g44.json.new" ] && [ "$(njobs)" = 0 ] && ! ls "$S"/b/g44-t*.md > /dev/null 2>&1 && ok || bad "G1 a fresh reservation was not respected (rc $rc): $(cat "$S/enq.out")"
+# a stale reservation (older than 10 minutes, no job of that id anywhere) is taken over with its briefs
+cleanall; mkdir -p "$S/h/groups"; : > "$S/h/groups/g45.json.new"; echo "left by a dead enqueue" > "$S/b/g45-t01.md"
+old() { "$REALPY" -c 'import os, sys, time; t = time.time() - 700; os.utime(sys.argv[1], (t, t))' "$1"; }
+old "$S/h/groups/g45.json.new"
+fo g45; rc=$?
+[ $rc = 0 ] && [ "$(njobs)" = 4 ] && [ -f "$S/h/groups/g45.json" ] && [ ! -e "$S/h/groups/g45.json.new" ] && ok || bad "G1 a stale reservation was not taken over (rc $rc): $(cat "$S/enq.out")"
+grep -q 'left by a dead enqueue' "$S/b/g45-t01.md" && bad "G1 the stale brief was kept" || ok
+# ... but not when a job of that id exists anywhere
+cleanall; mkdir -p "$S/h/groups" "$S/q/running"; : > "$S/h/groups/g46.json.new"; echo "keep me" > "$S/b/g46-t01.md"; : > "$S/q/running/2-1-20261201120000-g46-t02.job"
+old "$S/h/groups/g46.json.new"
+fo g46; rc=$?
+[ $rc = 2 ] && [ -f "$S/h/groups/g46.json.new" ] && grep -q 'keep me' "$S/b/g46-t01.md" && ok || bad "G1 a stale reservation with a job of that id was taken over (rc $rc): $(cat "$S/enq.out")"
+rm -f "$S/b/g46-t01.md"
+# a queue folder that cannot be listed refuses (skipped where chmod 000 does not stop ls: root, Windows)
+cleanall; mkdir -p "$S/q/held"; chmod 000 "$S/q/held"
+if ls "$S/q/held" > /dev/null 2>&1; then
+  chmod 755 "$S/q/held"; skipcase "chmod 000 does not stop listing a folder here; the unlistable queue folder case did not run"
+else
+  fo g47; rc=$?
+  chmod 755 "$S/q/held"
+  [ $rc = 2 ] && grep -q 'cannot list the queue folder held' "$S/enq.out" && nothing && ok || bad "G1 an unlistable queue folder did not refuse (rc $rc): $(cat "$S/enq.out")"
+fi
+
+# ---------- G5, G7, G8: -rpt ids, empty briefs, ids with a trailing newline ----------
+tl "internal/a${TAB}fine"
+cleanall; enq --prio 2 --kind hunt --id x-rpt --brief b.md --base abcdef1 --turns 40 --pkg internal/a > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && grep -q -- '--continuation' "$S/enq.out" && [ "$(njobs)" = 0 ] && ok || bad "G5 a user id ending in -rpt was accepted (rc $rc): $(cat "$S/enq.out")"
+enq --prio 1 --kind hunt --id x-rpt --brief b.md --base abcdef1 --turns 12 --pkg internal/a --continuation > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 0 ] && [ "$(cat "$(jobfile x-rpt)")" = "x-rpt hunt b.md abcdef1 12 internal/a - - - -" ] && ok || bad "G5 --continuation did not queue a -rpt job (rc $rc): $(cat "$S/enq.out")"
+enq --prio 1 --kind hunt --id notrpt --brief b.md --base abcdef1 --turns 12 --pkg internal/a --continuation > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && ok || bad "G5 --continuation with an id that does not end in -rpt was accepted (rc $rc)"
+cleanall; enq --prio 1 --kind hunt --id y-rpt --brief b.md --base abcdef1 --turns 12 --targets "$S/targets.txt" --continuation > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && nothing && ok || bad "G5 --continuation with --targets was accepted (rc $rc)"
+: > "$S/b/empty.md"
+cleanall; enq --prio 2 --kind hunt --id em1 --brief empty.md --base abcdef1 --turns 40 --pkg internal/a > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && grep -q 'is empty' "$S/enq.out" && [ "$(njobs)" = 0 ] && ok || bad "G7 an empty brief was queued as a single job (rc $rc): $(cat "$S/enq.out")"
+cleanall; enq --prio 2 --kind hunt --id em2 --brief empty.md --base abcdef1 --turns 40 --targets "$S/targets.txt" > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && grep -q 'is empty' "$S/enq.out" && nothing && ok || bad "G7 an empty brief was fanned out (rc $rc): $(cat "$S/enq.out")"
+printf '  \n\n' > "$S/b/empty.md"
+cleanall; enq --prio 2 --kind hunt --id em3 --brief empty.md --base abcdef1 --turns 40 --targets "$S/targets.txt" > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && nothing && ok || bad "G7 a blank brief was fanned out (rc $rc)"
+NL=$(printf '\n_'); NL=${NL%_}   # one newline (a command substitution would strip a trailing one)
+cleanall; enq --prio 2 --kind hunt --id "nl1$NL" --brief b.md --base abcdef1 --turns 40 --pkg internal/a > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && [ "$(njobs)" = 0 ] && ok || bad "G8 an id with a trailing newline was accepted (rc $rc)"
+enq --prio 2 --kind hunt --id nl2 --brief "b.md$NL" --base abcdef1 --turns 40 --pkg internal/a > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && [ "$(njobs)" = 0 ] && ok || bad "G8 a brief name with a trailing newline was accepted (rc $rc)"
+enq --prio 2 --kind hunt --id nl3 --brief b.md --base "abcdef1$NL" --turns 40 --pkg internal/a > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && [ "$(njobs)" = 0 ] && ok || bad "G8 a base with a trailing newline was accepted (rc $rc)"
+enq --prio 2 --kind hunt --id nl4 --brief b.md --base abcdef1 --turns 40 --pkg "internal/a$NL" > "$S/enq.out" 2>&1; rc=$?
+[ $rc = 2 ] && [ "$(njobs)" = 0 ] && ok || bad "G8 a package with a trailing newline was accepted (rc $rc)"
+tl "internal/a${TAB}fine"
+cleanall
+longpk=$(printf '%0192d' 0 | tr 0 a)
+tl "internal/${longpk}x${TAB}t"; fo pk1; rc=$?
+[ $rc = 2 ] && grep -q 'the package is 202 characters' "$S/enq.out" && nothing && ok || bad "G8 a 202-character package was accepted (rc $rc): $(cat "$S/enq.out")"
+tl "internal/a${TAB}fine"
 
 # ---------- the runner: fan-in after a target job finishes or is held ----------
 cat > "$S/run.sh" <<'EOF'
@@ -207,9 +325,9 @@ R=$S/h/groups/g30.report.md
 [ -f "$R" ] && ok || bad "R12 the runner wrote no group report: $(ls "$S/h/groups" 2>&1)"
 grep -q '^| 1 | internal/a: check the parser | g30-t01 | found |$' "$R" && grep -q '^| 2 | cmd/tool: check the flags | g30-t02 | nothing |$' "$R" && grep -q '^| 3 | internal/b: check retries | g30-t03 | held |$' "$R" && ok || bad "R12 the report table: $(grep '^|' "$R" 2>/dev/null)"
 grep -q 'FOUND: bug in the parser' "$R" && grep -q 'empty result' "$R" && ok || bad "R12 the report's result blocks are missing"
-ls "$S/h/groups" | grep -q '\.tmp' && bad "R12 a temporary file was left in groups/" || ok
-grep -q 'fan-in for group' "$S/q/queue.log" && bad "R12 a fan-in failure was logged: $(grep 'fan-in' "$S/q/queue.log")" || ok
-grep -q 'unbound variable' "$S/out.txt" && bad "an unbound variable under $BASH_BIN: $(grep unbound "$S/out.txt")" || ok
+[ -d "$S/h/groups" ] && [ -z "$(ls -A "$S/h/groups" | grep -v -E '^g30\.(json|report\.md)$')" ] && ok || bad "R12 a temporary or reservation file was left in groups/: $(ls -A "$S/h/groups" 2>&1)"
+nolines "$S/q/queue.log" 'fan-in for group' "R12 a fan-in failure was logged: $(grep 'fan-in' "$S/q/queue.log" 2>/dev/null)"
+nolines "$S/out.txt" 'unbound variable' "an unbound variable under $BASH_BIN: $(grep unbound "$S/out.txt" 2>/dev/null)"
 # a fan-in that fails is logged and the job is not affected
 cleanall; rm -rf "$S/runs"
 tl "internal/a${TAB}check the parser"
@@ -223,5 +341,5 @@ echo "solo-t01 hunt b.md abcdef1 40 internal/a - - - -" > "$S/q/pending/2-1-2026
 runner 2
 [ "$(where solo-t01)" = done ] && [ ! -e "$S/h/groups" ] && ok || bad "R12 a job without a group file: $(where solo-t01), groups: $(ls "$S/h" 2>&1)"
 
-echo "test-fanout: $pass passed, $fail failed ($RUNNER; runner bash: $BASH_BIN)"
+echo "test-fanout: $pass passed, $fail failed, $skipped skipped ($RUNNER; runner bash: $BASH_BIN, ${BASH_BIN##*/} $("$BASH_BIN" -c 'echo $BASH_VERSION'))"
 [ $fail -eq 0 ]

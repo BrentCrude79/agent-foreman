@@ -66,6 +66,8 @@ if ! [[ $REPORT_TURNS =~ $_re_rt ]] || [ $((10#$REPORT_TURNS)) -lt 1 ]; then
 fi
 REPORT_TURNS=$((10#$REPORT_TURNS))
 CUT_BRANCH=""   # the drafts-cut/ branch fq_save_cutoff made last (empty when it saved nothing)
+CUT_BASE=""     # the base commit of the job run_one is running (fq_commit_draft checks fq-progress.md against it)
+COMMIT_WHY=""   # a readable reason fq_commit_draft refused a commit (added to the hold reasons)
 QROOT=${DRAFTS_ROOT:-$HOME_DIR/queue}
 # Two runners share one queue: DRAFTS_AGENT names this one (main by default), DRAFTS_FIRST lists the lane
 # classes this agent takes first (S1 S2 S3 = no preference), DRAFTS_AGENTS lists every agent that may pin a job.
@@ -375,6 +377,17 @@ hold_file() {  # $1 = path in pending/running, $2 = reason, $3 = id
   return 0
 }
 
+# Move a finished job from running/ to done/. The claim marker goes only after the move worked. When the move fails the
+# marker stays (a job is never left in running/ unmarked), a line is logged and 1 is returned: the caller logs no success.
+fq_to_done() {  # $1 file name, $2 id
+  if mv "$QROOT/running/$1" "$QROOT/done/$1" 2>/dev/null && [ -f "$QROOT/done/$1" ] && [ ! -f "$QROOT/running/$1" ]; then
+    rm -f "$QROOT/running/$1.agent"
+    return 0
+  fi
+  fq_log "${2:-$1}: could not move $1 from running/ to done/; it stays in running/ with its claim marker"
+  return 1
+}
+
 # Hold a job that is still in pending/: only if the file is still there (another runner may have claimed it
 # meanwhile), and only while this runner holds the job's claim folder (the same helper as claim_job). $3 is the
 # id, or empty for a malformed line (it has no run folder).
@@ -396,7 +409,7 @@ cover_json_for() { echo "$RUNS/$1/cover.json"; }
 
 PICK=""
 pick_job() {
-  local f p fid _a _pinned
+  local f p fid _a _pinned _pw
   PICK=""
   while IFS= read -r f; do
     # First, before every other check: a job pinned to another agent is not this agent's, even when its
@@ -412,6 +425,12 @@ pick_job() {
     if ! parse_job "$p" "$f"; then
       hold_pending "$f" "malformed job file" ""; continue
       # (held, or left in pending when another runner holds its claim folder)
+    fi
+    # A report-only continuation is not picked while its parent is still in running/: the parent must be done first
+    # (skipped for this round). A queue folder that cannot be listed skips it too.
+    if [ "$(type -t fq_is_continuation)" = function ] && fq_is_continuation "$J_id"; then
+      _pw=$(fq_job_where "${J_id%-rpt}") || { log_once "report-only continuation $J_id waits: a queue folder cannot be listed"; continue; }
+      [ "$_pw" = running ] && continue
     fi
     if [ "$GATE_NIGHT" = 0 ] && [ "$GATE_AWAY" = 0 ] && heavy_grading "$J_kind" "$J_pkg"; then
       log_once "deferred heavy-package job(s) while the user is present and it is not night (first: $J_id)"
@@ -460,7 +479,7 @@ defer_for_game() {
   local f=$1 id=$2 what=$3
   if ! fq_save_cutoff "$id"; then
     fq_log "game signal on: $id's $what deferred, but its work could not be saved; held, worktree kept"
-    hold_file "$QROOT/running/$f" "game signal on and the work could not be saved" "$id"
+    hold_file "$QROOT/running/$f" "game signal on and the work could not be saved${COMMIT_WHY:+ ($COMMIT_WHY)}" "$id"
     return 0
   fi
   fq_log "game signal on: $id's $what deferred; work saved, worktree kept, job back to pending"
@@ -475,8 +494,23 @@ run_one() {  # $1 = file name (already parsed: J_*)
   local REPO REPO_WIN; REPO=$(repo_path "$repo"); REPO_WIN=$(repo_win "$repo")
   local RD=$RUNS/$id L
   mkdir -p "$RD"; L=$RD/$id.log
-  CUT_BRANCH=""
+  CUT_BRANCH=""; CUT_BASE=$base; COMMIT_WHY=""
+  # A test that loads run_one alone has no fq_to_done: the plain move then.
+  if [ "$(type -t fq_to_done)" != function ]; then
+    fq_to_done() { mv "$QROOT/running/$1" "$QROOT/done/$1" && rm -f "$QROOT/running/$1.agent"; }
+  fi
+  # Is this job a report-only continuation? (only when its parent's report-cut.txt names it)
+  local isrpt=0 progfail=0
+  if [ "$(type -t fq_is_continuation)" = function ] && fq_is_continuation "$id"; then isrpt=1; fi
   # (pick_job claimed the job already: a job that cannot be claimed is never handed to run_one)
+  # The report point of this job was taken in an earlier run (a crash left the parent in running/ after its continuation
+  # was queued): it is handled. Not run again, not an empty result: moved to done/.
+  if [ "$(type -t fq_cut_handled)" = function ] && fq_cut_handled "$id" "$base" "$f"; then
+    fq_log "$id: its report point was taken before ($RD/report-cut.txt names $id-rpt, which is queued); not run again, moved to done"
+    fq_cleanup_wt "$id"
+    fq_to_done "$f" "$id"
+    return
+  fi
   fq_cleanup_wt "$id"
   local g0; g0=$(gatelines)
   local _agent_suf=""; [ "$AGENT" != main ] && _agent_suf=" agent $AGENT"
@@ -485,11 +519,12 @@ run_one() {  # $1 = file name (already parsed: J_*)
   # alone does not have it, and the job then runs with all its turns).
   local runturns=$turns
   if [ "$(type -t fq_report_cap)" = function ]; then runturns=$(fq_report_cap "$id" "$turns" "${REPORT_POINT:-100}"); fi
-  [ "$runturns" = "$turns" ] || fq_log "$id: report point ${REPORT_POINT}%: runs with $runturns of its $turns turns"
+  [ "$runturns" = "$turns" ] || fq_log "$id: report point ${REPORT_POINT:-100}%: runs with $runturns of its $turns turns"
   fq_run_job "$id" "$brief" "$base" "$runturns" "$kind" "$L"
   local rc=$?
-  # Whatever the outcome, the progress file leaves the worktree first (it never reaches a commit, a patch or a gate).
-  if [ "$(type -t fq_save_progress)" = function ]; then fq_save_progress "$id" "$RD" "$rc"; fi
+  # Whatever the outcome, the progress file leaves the worktree first (it never reaches a commit, a patch or a gate). A
+  # current file that could not be saved (progfail) keeps the worktree when a report would be built from it (see below).
+  if [ "$(type -t fq_save_progress)" = function ]; then fq_save_progress "$id" "$RD" "$rc" || progfail=1; fi
   fq_log "end $id rc=$rc $(grep -a '^Outcome:' "$L" | tail -1)"
   if [ $rc -eq 8 ]; then
     # Low-memory / yield refusal from run-model-task.ps1: retry later, no attempt counted (EMPTY unchanged).
@@ -499,7 +534,7 @@ run_one() {  # $1 = file name (already parsed: J_*)
     if ! fq_save_cutoff "$id"; then
       if [ -d "$(fq_wt_path "$id")" ]; then
         fq_log "low memory / yield (exit 8): $id's partial work could not be saved; held, worktree kept, not rerun"
-        hold_file "$QROOT/running/$f" "low-memory exit and the partial work could not be saved" "$id"
+        hold_file "$QROOT/running/$f" "low-memory exit and the partial work could not be saved${COMMIT_WHY:+ ($COMMIT_WHY)}" "$id"
         return
       fi
       fq_log "low memory / yield (exit 8): $id has no worktree; nothing was saved"
@@ -517,7 +552,7 @@ run_one() {  # $1 = file name (already parsed: J_*)
   # so a rerun never throws it away. A failed save holds the job, it is not rerun.
   if [ $rc -eq 3 ]; then
     case $kind in hunt|cover|testgap|fixtest)
-      fq_save_cutoff "$id" || { fq_log "cut-off: $id's partial work could not be saved; held, not rerun"; hold_file "$QROOT/running/$f" "cut-off work could not be saved" "$id"; return; } ;;
+      fq_save_cutoff "$id" || { fq_log "cut-off: $id's partial work could not be saved; held, not rerun"; hold_file "$QROOT/running/$f" "cut-off work could not be saved${COMMIT_WHY:+ ($COMMIT_WHY)}" "$id"; return; } ;;
     esac
   fi
   # A turn-limit run is graded like a finished one when it left changes.
@@ -527,6 +562,14 @@ run_one() {  # $1 = file name (already parsed: J_*)
   fi
   local got; got=$(fq_got "$kind" "$rc" "$L")
   if [ -z "$got" ]; then
+    # The progress file of this run could not be saved: a report built now would use stale or no progress text, and the
+    # cleanup below would delete the only current copy. Held, worktree kept (not counted as an empty result). A
+    # continuation does not use its own progress file (its parent's is used), so it is not held for this.
+    if [ $progfail = 1 ] && [ $isrpt = 0 ]; then
+      fq_log "$id: its progress file could not be saved; held with the worktree kept, no report built from stale text"
+      hold_file "$QROOT/running/$f" "the progress file could not be saved; worktree kept" "$id"
+      return
+    fi
     # A job cut at its report-point cap with no report gets ONE report-only continuation (not an empty result: the
     # stop-after-3 counter is not touched). A refusal falls through to the empty-result handling below.
     if [ "$(type -t fq_report_cut)" = function ] && [ "${REPORT_POINT:-100}" -lt 100 ] && fq_report_applies "$id" && fq_cut_at_cap "$rc" "$L"; then
@@ -534,14 +577,14 @@ run_one() {  # $1 = file name (already parsed: J_*)
     fi
     # A report-only continuation that came back empty gets a mechanical report from its parent's progress blocks (no
     # model call); with no STEP block at all it is held as empty, as any job is.
-    case $id in *-rpt)
+    if [ $isrpt = 1 ]; then
       if [ "$(type -t fq_report_mechanical_job)" = function ] && fq_report_mechanical_job "$f" "$id" "$pkg" "$kind"; then
         EMPTY=$((EMPTY + 1))
         fq_log "$id came back empty (rc=$rc; $EMPTY in a row); its mechanical report was written from the progress blocks"
         if [ $EMPTY -ge 3 ]; then fq_log "stop: three empty results in a row; last was $id"; STOPNOW=1; fi
         return
-      fi ;;
-    esac
+      fi
+    fi
     EMPTY=$((EMPTY + 1))
     fq_log "$id came back empty (rc=$rc; $EMPTY in a row)"
     fq_cleanup_wt "$id"
@@ -556,7 +599,7 @@ run_one() {  # $1 = file name (already parsed: J_*)
   # A draft (dr-*, a logtriage job that writes code) that left changes gets the same checks as the test-writing
   # kinds; one that changed nothing has nothing to judge (and may rightly have run no go command).
   local gated=0 rptjob=0 cont=""
-  case $id in *-rpt) rptjob=1; cont=" (report-only continuation of ${id%-rpt})" ;; esac
+  if [ $isrpt = 1 ]; then rptjob=1; cont=" (report-only continuation of ${id%-rpt})"; fi
   if [ $rptjob = 1 ]; then
     # A report-only continuation answers in text: no test file, no go command through the gate is asked of it. It must
     # not change files at all: one that did is held with its worktree kept.
@@ -614,12 +657,16 @@ run_one() {  # $1 = file name (already parsed: J_*)
         fq_hunt_checks "$id" "$base" "$pkg" "$other" "$tags" "$RD" "$got"
       fi
       fq_cleanup_wt "$id"
-      mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
+      fq_to_done "$f" "$id" || return   # a failed move is logged and the marker kept: no success line
       fq_log "result $id hunt $pkg collected: $(grep -a -E '^(ok|FAIL|--- FAIL)' "$RD/$id.checks" | head -4 | tr '\n' ' ') $got$cont"
       ;;
     logtriage)
-      cp "$L" "$RD/report.md"
-      mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
+      if ! cp "$L" "$RD/report.md" 2>/dev/null || [ ! -s "$RD/report.md" ]; then
+        fq_log "$id: could not copy the log to $RD/report.md; held"
+        hold_file "$QROOT/running/$f" "the report could not be written" "$id"
+        return
+      fi
+      fq_to_done "$f" "$id" || return
       fq_log "result $id logtriage report at $RD/report.md$cont"
       fq_continue "$id" "$brief" "$turns" "$pkg" "$RD/report.md" "$repo"
       ;;
@@ -644,16 +691,34 @@ run_one() {  # $1 = file name (already parsed: J_*)
 fq_commit_draft() {  # $1 id, $2 message
   local id=$1 msg=${2:-"Draft $1 (ran out of turns; a continuation follows; never merged as is)"}
   local W; W=$(fq_wt_path "$id")
+  COMMIT_WHY=""   # why a commit was refused, when the reason is one a person should read (the hold reasons add it)
   [ -d "$W" ] || return 1
   fq_wt_git_ok "$W" || { fq_log "$id: its worktree's .git does not point into the repository; not committed"; return 1; }
   local Wg; Wg=$(fq_git -C "$W" rev-parse --show-toplevel 2>/dev/null); [ -n "$Wg" ] && W=$Wg
+  # A worktree whose HEAD already holds fq-progress.md while the job's base does not (CUT_BASE, set by run_one): the file
+  # is in a commit of the kept branch already, which this runner never allows. Refused, so the job is held.
+  if [ -n "${CUT_BASE:-}" ] && fq_git -C "$W" cat-file -e HEAD:fq-progress.md > /dev/null 2>&1 \
+     && ! fq_git -C "$W" cat-file -e "$CUT_BASE:fq-progress.md" > /dev/null 2>&1; then
+    COMMIT_WHY="fq-progress.md is already in the worktree's commits and not in the base"
+    fq_log "$id: $COMMIT_WHY; not committed"; return 1
+  fi
   # The model runner stages every file after a run, the progress file included, and the excludes below only keep it out
-  # of what is added: take it out of the index first, so it never reaches the commit.
-  fq_git -C "$W" reset -q HEAD -- fq-progress.md > /dev/null 2>&1 || true
+  # of what is added: take it out of the index first, so it never reaches the commit. A reset that fails, or a progress
+  # file that is still staged afterwards, refuses the commit.
+  if ! fq_git -C "$W" reset -q HEAD -- fq-progress.md > /dev/null 2>&1; then
+    COMMIT_WHY="fq-progress.md could not be taken out of the index"
+    fq_log "$id: $COMMIT_WHY; not committed"; return 1
+  fi
   local -a EXC=(':(exclude)*.out' ':(exclude)*.cov' ':(exclude)*.cover' ':(exclude)*.coverprofile' ':(exclude)fq-progress.md')
   if ! fq_git -C "$W" add -A -- . ${EXC[@]+"${EXC[@]}"} > /dev/null 2>&1; then
     fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
     fq_log "$id: git add failed; not committed"; return 1
+  fi
+  local _pg
+  if ! _pg=$(fq_git -C "$W" diff --cached --name-only -- fq-progress.md 2>/dev/null) || [ -n "$_pg" ]; then
+    fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
+    COMMIT_WHY="fq-progress.md is still in the index"
+    fq_log "$id: $COMMIT_WHY; not committed"; return 1
   fi
   local drc
   fq_git -C "$W" diff --cached --quiet; drc=$?
@@ -704,6 +769,7 @@ fq_commit_draft() {  # $1 id, $2 message
 fq_save_cutoff() {  # $1 id, $2 stamp (date +%Y%m%d-%H%M%S in real runs)
   local id=$1 stamp=${2:-$(date +%Y%m%d-%H%M%S)} sha sha_full W _st _rc _crc
   CUT_BRANCH=""   # set below when a branch is made (the report point names it)
+  COMMIT_WHY=""
   W=$(fq_wt_path "$id")
   [ -d "$W" ] || { fq_log "cut-off: $id's worktree is missing; not saved"; return 1; }
   fq_wt_git_ok "$W" || { fq_log "cut-off: $id's worktree's .git does not point into the repository; not saved"; return 1; }
@@ -765,6 +831,9 @@ fq_continue() {  # $1 id, $2 brief, $3 turns, $4 pkg, $5 report, $6 repo key (de
     rootbrief=""; [ -n "$rj" ] && rootbrief=$(cut -d' ' -f3 "$rj")
   fi
   [ -n "$rootbrief" ] && [ -f "$BDIR/$rootbrief" ] || { fq_log "continuation: $id's first brief ($rootbrief) is gone; not continued"; return 0; }
+  # (an unreadable or empty first brief, or report, would make a continuation without its task: not continued)
+  { [ -r "$BDIR/$rootbrief" ] && [ -s "$BDIR/$rootbrief" ] && [ -r "$report" ] && [ -s "$report" ]; } \
+    || { fq_log "continuation: $id's first brief ($rootbrief) or its report is unreadable or empty; not continued"; return 0; }
   # Before any git runs in the model's worktree, its .git must be a plain file that points at this worktree's own
   # folder in the repository; the runner's git there runs with no hooks and no fsmonitor. The same check as every
   # other runner git (fq_wt_git_ok, drafts-lib.sh).
@@ -790,9 +859,12 @@ fq_continue() {  # $1 id, $2 brief, $3 turns, $4 pkg, $5 report, $6 repo key (de
   nid=$root-k$((n + 1)); nb=draft-$nid.md
   {
     echo "CONTINUATION job (the runner queues continuation drafts). Your earlier run of this same brief ($id) used all its turns. Its work, and the work of the runs before it, is already in this worktree (base $sha, local branch drafts/draft-$id), and its final report is at the end of this brief. Do NOT redo or rewrite work that is finished. First read the files that report lists as changed. Then do only what it lists as not done or left undone, plus any brief item it does not mention. Keep every TODO marker as it is, unless the brief settles it. Search with the Grep tool and list folders with the Glob tool. Your final message follows the brief's format, and also says which of the earlier report's undone items you finished."
-    echo; echo "---- THE BRIEF ----"; echo; cat "$BDIR/$rootbrief"
-    echo; echo "---- YOUR EARLIER RUN'S FINAL REPORT ($id) ----"; echo; cat "$report"
-  } > "$BDIR/.$nb.tmp" && mv -f "$BDIR/.$nb.tmp" "$BDIR/$nb"
+    echo; echo "---- THE BRIEF ----"; echo; cat "$BDIR/$rootbrief" \
+      && echo && echo "---- YOUR EARLIER RUN'S FINAL REPORT ($id) ----" && echo && cat "$report"
+  } > "$BDIR/.$nb.tmp" && mv -f "$BDIR/.$nb.tmp" "$BDIR/$nb" || {
+    rm -f "$BDIR/.$nb.tmp" 2>/dev/null
+    fq_log "continuation: $id: could not write the continuation brief; not continued"; return 0
+  }
   if "$PY" -I "$T/drafts_enqueue.py" --prio 1 --open --kind logtriage --id "$nid" --brief "$nb" --base "$sha" \
        --turns "$turns" --pkg "$pkg" --repo "$repo" >> "$LOGFILE" 2>&1; then
     fq_log "continuation: $id ran out of turns; queued $nid (base $sha, branch drafts/draft-$id, prio 1, $turns turns)"
@@ -808,12 +880,16 @@ fq_continue() {  # $1 id, $2 brief, $3 turns, $4 pkg, $5 report, $6 repo key (de
 # a crash between two steps loses no work and queues nothing twice:
 #   (a) the partial work is committed and kept on drafts-cut/<id>-<stamp> (fq_save_cutoff); a failed commit holds the
 #       job with its worktree kept and queues nothing;
-#   (b) the brief is written through .tmp and mv;  (c) the job is queued by the enqueuer;
-#   (d) report-cut.txt names the continuation (and the kept branch) in the run folder;
-#   (e) the worktree is cleaned up;  (f) the parent job moves to done.
-# A crash after (c) leaves the parent in running/; the restart reruns it, finds <id>-rpt queued and refuses a second one.
-# Returns 0 = handled (queued, or held with the worktree kept); 1 = refused or failed before anything was queued: the
-# caller goes on as for an empty result. args: file name, id, brief, base, pkg, repository key
+#   (b) the brief is written through .tmp and mv;
+#   (c) report-cut.txt in the run folder says what is intended (state: intended): the continuation, the kept branch, the
+#       base, the parent's job file name. It comes BEFORE the enqueue, so the continuation is never queued without it (a
+#       job named <id>-rpt is a continuation only when the parent's report-cut.txt names it);
+#   (d) the continuation is queued by the enqueuer (--continuation);
+#   (e) the worktree is cleaned up;  (f) the parent job moves to done (checked; a failed move keeps the claim marker).
+# A crash after (d) leaves the parent in running/; the restart finds report-cut.txt naming <id>-rpt for the same base and
+# job file, with <id>-rpt queued: the parent is handled, moved to done, never run again (run_one, and here).
+# Returns 0 = handled (queued, already handled, or held with the worktree kept); 1 = refused or failed before anything was
+# queued: the caller goes on as for an empty result. args: file name, id, brief, base, pkg, repository key
 fq_report_cut() {
   local f=$1 id=$2 brief=$3 base=$4 pkg=$5 repo=$6
   local rid=$id-rpt RD=$RUNS/$id W rkind=hunt cutb where re_id='^[a-z0-9-]+$' rbrief tmp note
@@ -821,15 +897,27 @@ fq_report_cut() {
   if [ ${#rid} -gt 60 ] || ! [[ $rid =~ $re_id ]]; then
     fq_log "$id: no report-only continuation: $rid is not a plain id of at most 60 characters"; return 1
   fi
-  where=$(fq_job_where "$rid")
-  if [ -n "$where" ]; then fq_log "$id: no report-only continuation: $rid is already in $where/"; return 1; fi
+  if ! where=$(fq_job_where "$rid"); then
+    fq_log "$id: a queue folder cannot be listed, so it is not known whether $rid exists; nothing queued, held, worktree kept"
+    hold_file "$QROOT/running/$f" "a queue folder could not be listed; no report-only continuation queued" "$id"
+    return 0
+  fi
+  if [ -n "$where" ]; then
+    if fq_cut_handled "$id" "$base" "$f"; then
+      # The continuation was queued by an earlier run of this job (report-cut.txt says so): this job is handled.
+      fq_log "$id: its report-only continuation $rid is already in $where/ and report-cut.txt names it; the job is done (worktree kept)"
+      fq_to_done "$f" "$id"
+      return 0
+    fi
+    fq_log "$id: no report-only continuation: $rid is already in $where/"; return 1
+  fi
   case $brief in */*|*..*) brief="" ;; esac
   if [ -z "$brief" ] || [ ! -f "$BDIR/$brief" ]; then fq_log "$id: no report-only continuation: the original brief is gone"; return 1; fi
   # (a) A hunt-like kind cut by the turn cap was saved already by run_one (CUT_BRANCH); do not save it twice.
   if [ -d "$W" ] && [ -z "${CUT_BRANCH:-}" ]; then
     if ! fq_save_cutoff "$id"; then
       fq_log "$id: cut at its turn limit and its partial work could not be saved; held, worktree kept, no report-only job queued"
-      hold_file "$QROOT/running/$f" "cut at the turn limit and the partial work could not be saved" "$id"
+      hold_file "$QROOT/running/$f" "cut at the turn limit and the partial work could not be saved${COMMIT_WHY:+ ($COMMIT_WHY)}" "$id"
       return 0
     fi
   fi
@@ -840,24 +928,34 @@ fq_report_cut() {
     rm -f "$tmp" 2>/dev/null
     fq_log "$id: could not write the report-only brief; not continued"; return 1
   fi
-  # (c)
-  [ "$repo" = "$DEFAULT_REPO" ] || rkind=logtriage
-  if ! "$PY" -I "$T/drafts_enqueue.py" --prio 1 --open --kind "$rkind" --id "$rid" --brief "$rbrief" --base "$base" \
-       --turns "$REPORT_TURNS" --pkg "$pkg" --repo "$repo" >> "$LOGFILE" 2>&1; then
-    rm -f "$BDIR/$rbrief" 2>/dev/null
-    fq_log "$id: queuing $rid failed; not continued"; return 1
-  fi
-  # (d)
+  # (c) the note first: the continuation is a continuation only because this file names it
   mkdir -p "$RD" 2>/dev/null
   note=$RD/report-cut.txt
-  if ! { printf 'continuation: %s\n' "$rid"; printf 'branch: %s\n' "${cutb:-none}"; printf 'base: %s\n' "$base"; } > "$note.tmp" 2>/dev/null \
+  if ! { printf 'continuation: %s\n' "$rid"; printf 'branch: %s\n' "${cutb:-none}"; printf 'base: %s\n' "$base"
+         printf 'job: %s\n' "$f"; printf 'state: intended\n'; } > "$note.tmp" 2>/dev/null \
      || ! mv -f "$note.tmp" "$note" 2>/dev/null; then
-    rm -f "$note.tmp" 2>/dev/null
-    fq_log "$id: could not write report-cut.txt ($rid is queued anyway)"
+    rm -f "$note.tmp" "$BDIR/$rbrief" 2>/dev/null
+    fq_log "$id: could not write report-cut.txt; no report-only continuation queued"; return 1
+  fi
+  # (d)
+  [ "$repo" = "$DEFAULT_REPO" ] || rkind=logtriage
+  if ! "$PY" -I "$T/drafts_enqueue.py" --prio 1 --open --kind "$rkind" --id "$rid" --brief "$rbrief" --base "$base" \
+       --turns "$REPORT_TURNS" --pkg "$pkg" --repo "$repo" --continuation >> "$LOGFILE" 2>&1; then
+    # The brief and the note go only when no job of that id exists (the enqueuer may have written the job and then failed).
+    if ! where=$(fq_job_where "$rid"); then
+      fq_log "$id: queuing $rid failed and a queue folder cannot be listed; brief and report-cut.txt kept; held, worktree kept"
+      hold_file "$QROOT/running/$f" "queuing the report-only continuation failed and the queue could not be listed" "$id"
+      return 0
+    fi
+    if [ -z "$where" ]; then
+      rm -f "$BDIR/$rbrief" "$note" 2>/dev/null
+      fq_log "$id: queuing $rid failed; not continued"; return 1
+    fi
+    fq_log "$id: the enqueuer reported a failure but $rid is in $where/; treated as queued (brief and report-cut.txt kept)"
   fi
   # (e) (f)
   fq_cleanup_wt "$id"
-  mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
+  fq_to_done "$f" "$id" || return 0   # the continuation is queued; the parent stays in running/ with its marker (logged)
   fq_log "$id: cut at its turn limit with no report; queued $rid (report only, $REPORT_TURNS turns, first in line); partial work: ${cutb:-none}"
   return 0
 }
@@ -871,7 +969,8 @@ fq_report_mechanical_job() {
   local branch="" statf="" b verdict re_cut='^drafts-cut/[a-z0-9-]+-[0-9]{8}-[0-9]{6}(-[0-9]+)?$'
   if [ -f "$PD/report-cut.txt" ] && [ ! -L "$PD/report-cut.txt" ]; then
     b=$(sed -n 's/^branch: //p' "$PD/report-cut.txt" | head -n 1 | tr -d '\r')
-    if [[ $b =~ $re_cut ]]; then branch=$b; fi
+    # the branch must be one this parent's cut made (drafts-cut/<parent>-<stamp>), not another job's
+    if [[ $b =~ $re_cut ]]; then case $b in "drafts-cut/$parent-"*) branch=$b ;; esac; fi
   fi
   mkdir -p "$RD"
   if [ -n "$branch" ]; then
@@ -889,7 +988,8 @@ fq_report_mechanical_job() {
   verdict=$(head -n 1 "$RD/report.md")
   { echo "== verdict"; echo "$verdict"; echo "== mechanical report from the progress blocks of $parent (no replay)"; } > "$RD/$id.checks"
   fq_cleanup_wt "$id"
-  mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
+  # a failed move is logged by fq_to_done, the marker stays; no success line, and the caller holds the job as empty
+  fq_to_done "$f" "$id" || return 1
   fq_log "result $id $kind $pkg collected (mechanical report, PARTIAL; report-only continuation of $parent): $verdict"
   return 0
 }
