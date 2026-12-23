@@ -933,6 +933,12 @@ switch -CaseSensitive ($Verb) {
     $rec = $null
     if ($pf.State -eq 'ok') { $rec = ConvertFrom-PidText $pf.Text }
     if (-not $rec) { 'RJ-STOP FAIL 1 alive (the pid file is unreadable)'; exit 0 }
+    # The launcher starts after the start marker is written. A record that is older (or a job with no readable
+    # marker) names something else, whose processes must never be touched.
+    $mk = Read-SmallFile (Join-Path $jd 'start.marker') 64
+    $ms = $null
+    if ($mk.State -eq 'ok') { $ms = ConvertFrom-TicksText $mk.Text ([DateTime]::UtcNow) }
+    if (-not $ms -or $rec.Id -le 4 -or $rec.Ticks -lt $ms.AddSeconds(-10).Ticks) { 'RJ-STOP FAIL 1 alive (the pid file does not fit this job; nothing was stopped)'; exit 0 }
     $res = Stop-JobTree $rec
     if ($res.Alive -eq 0) { "RJ-STOP OK $($res.Killed)" } else { "RJ-STOP FAIL $($res.Alive) alive" }
     exit 0

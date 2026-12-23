@@ -224,6 +224,9 @@ folder that is removed on exit (not after `kill -9` or a power cut).
   `b/` prefixes and refuses other patches.
 - Applying a patch here runs the filter drivers (for example Git LFS) that your own git config and the base's
   `.gitattributes` name, as any checkout does.
+- A stop refuses a process record that is older than the job's start marker, or a job with no readable marker
+  (`RJ-STOP FAIL 1 alive (the pid file does not fit this job; nothing was stopped)`): it never touches a process
+  the job did not start because of a wrong or planted `pid` file.
 - A poll or stop that cannot read a process's start time counts it as alive (it is never taken for an end); a
   stop also fails while a job folder's state cannot be read.
 - `<root>/kept` grows with old job folders that were moved aside (a moved worktree's `.git` no longer points at a
