@@ -350,7 +350,7 @@ fi
 if [ "$how" = done ] && [ ! -s "$TMP/console.txt" ]; then
   how=nolog
 fi
-WLINE="Worktree: $W  (branch worker/$WT, base $SHA; ran on $HOST, $RROOT)"
+WLINE="Worktree: $W  (branch worker/$WT, base $SHA; ran on $HOST)"
 PLINE="Patch: ${lpatch:-(none)}"
 CLINE="Clean up: git -C \"$REPO\" worktree remove --force \"$W\"; git -C \"$REPO\" branch -D worker/$WT"
 case $how in
