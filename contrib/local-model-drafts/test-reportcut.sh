@@ -102,7 +102,7 @@ printf 'Outcome: error\n' > "$S/c5.log"; fq_cut_at_cap 1 "$S/c5.log" && bad "R5 
 # fq_job_where: the file name is matched whole
 mkdir -p "$S/jw/pending" "$S/jw/running" "$S/jw/done" "$S/jw/held"
 SAVEQ=$QROOT; QROOT=$S/jw
-: > "$QROOT/held/1-1-20261201120000-wa.job"; : > "$QROOT/pending/1-0-20261201120000-xa.job"; : > "$QROOT/done/1-0-20261201120000-a-rpt.job"
+: > "$QROOT/held/1-1-20261201120000-a.job"; : > "$QROOT/pending/1-0-20261201120000-xa.job"; : > "$QROOT/done/1-0-20261201120000-a-rpt.job"
 [ "$(fq_job_where a)" = held ] && ok || bad "R5 fq_job_where a = '$(fq_job_where a)' (xa and a-rpt are other ids)"
 : > "$QROOT/running/2-1-20261201120000-a.job"; [ "$(fq_job_where a)" = running ] && ok || bad "R5 fq_job_where did not find running"
 : > "$QROOT/pending/3-1-20261201120000-a.job"; [ "$(fq_job_where a)" = pending ] && ok || bad "R5 fq_job_where did not put pending first"
