@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"foreman/config"
@@ -179,7 +180,8 @@ func hostProblem(host string, r CallResult, refusePatterns []string) string {
 
 // ---- junctions ----
 
-// makeJunction creates link -> target (both absolute), with PowerShell's
+// makeJunction creates link -> target (both absolute): a symbolic link on
+// macOS and Linux; on Windows a junction, with PowerShell's
 // New-Item -ItemType Junction. It refuses an existing link path.
 func makeJunction(ctx context.Context, link, target string) error {
 	if _, err := os.Lstat(link); err == nil {
@@ -187,6 +189,12 @@ func makeJunction(ctx context.Context, link, target string) error {
 	}
 	if st, err := os.Stat(target); err != nil || !st.IsDir() {
 		return fmt.Errorf("junction target %s is not a directory", target)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(target, link); err != nil {
+			return fmt.Errorf("link %s: %w", link, err)
+		}
+		return nil
 	}
 	script := "New-Item -ItemType Junction -Path $env:FOREMAN_LINK -Target $env:FOREMAN_TARGET | Out-Null"
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)

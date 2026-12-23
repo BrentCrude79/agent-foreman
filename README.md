@@ -331,7 +331,7 @@ All keys of `config.json`. Required ones are marked. The shipped
 | `hosts` (required) | | map name to `local` or `runner`, plus `slots` |
 | `suites` | | map name to a Go or node suite |
 | `suiteOrder` | sorted | order suites are listed |
-| `junctions` | | shared directories (a `node_modules`) linked into a worktree |
+| `junctions` | | shared directories (a `node_modules`) linked into a worktree (a junction on Windows, a symbolic link elsewhere) |
 | `refusePatterns` | built-in list | lines a runner prints when it refuses a job |
 | `maxReruns` | 10 | most failing tests rerun alone |
 | `rerunCount` | 5 | `-count` of a rerun |
