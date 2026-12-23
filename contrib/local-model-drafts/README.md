@@ -25,6 +25,7 @@ loopback address. A remote test host (ssh, Windows) is optional.
 | `shim/go`, `shim/gofmt` | What the model's shell sees as `go` and `gofmt`. Each calls the gate, scrubs the environment, then runs the real tool (`DRAFTS_GO`, `DRAFTS_GOFMT`). |
 | `drafts_grade.py` | Grades a finished job: runs the gate first, then vet, the tests, coverage, forbidden-text and kind-specific rules. |
 | `remote_grade.py` | Runs the grading steps on the remote test host (`DRAFTS_REMOTE_HOST`); falls back to local when it is down. |
+| `remote-job/` | Runs a whole job on a second Windows machine, next to the model (`DRAFTS_REMOTE_JOB_HOST`); see its README. |
 | `remote-gotest/remote-gotest.sh`, `run-go.ps1`, `grade-go.ps1` | Ship a snapshot of a checkout to the remote host and run go or the grade steps there. The remote folder is `agent-foreman-build`. |
 | `gate_blocked_files.py` | Lists non-test Go files the gate already refuses, so briefs can say which files the model cannot touch. |
 | `relay-due.sh` | Lists finished results not yet passed on (`mark ID..` records them). |
@@ -73,6 +74,7 @@ The runner, the graders and the gate's `check` mode keep environment overrides, 
 | `DRAFTS_YIELD_HOOK` | Command checked while a job runs; exit 0 = give way and retry later. |
 | `DRAFTS_REMOTE_HOST` | ssh host of the remote test host. Empty = grade locally. |
 | `DRAFTS_REMOTE_TEST_ENV` | Optional `NAME=VALUE` set on the remote test run (capital name; value of letters, digits, `._-`). It is set before the run's go settings, which win, and may not name a `GO*` or `CGO_*` variable, `PATH`, `CC`, `CXX` or a proxy variable. |
+| `DRAFTS_REMOTE_JOB_HOST`, `DRAFTS_REMOTE_JOB_ROOT` | ssh alias of, and absolute folder on, a second Windows machine that runs whole jobs. Empty host = jobs run here. |
 | `DRAFTS_QUIET_START`, `DRAFTS_QUIET_END` | Quiet hours `HH:MM`: no job starts inside, a running job ends when they begin. Empty = none. |
 | `DRAFTS_NIGHT_START`, `DRAFTS_NIGHT_END` | Night window hours reported by `wait-window.ps1 -Check`. |
 | `DRAFTS_MIN_FREE_VRAM_MB` | Free graphics memory needed before the model starts. |

@@ -434,5 +434,23 @@ for _i in $(seq 1 50); do [ -f "$S/q/runner.lock/pid" ] && break; sleep 0.1; don
 [ "$(cat "$S/q/runner.lock/pid" 2>/dev/null)" = "testhost $rp" ] && ok || bad "G6: the pid file is not 'hostname pid': $(cat "$S/q/runner.lock/pid" 2>/dev/null)"
 wait $rp 2>/dev/null
 kill $lp 2>/dev/null; wait $lp 2>/dev/null
+# ---- remote jobs: fq_run_job hands the whole job to remote-job.sh, with the full commit, and returns its exit code ----
+hook() {  # $1 base, $2 host; the stand-in prints its arguments and exits 7
+  ( T=$S/rjt; REPO=$S/rjrepo; BDIR=$S/b; B=$S/b; RUNS=""; DRY=0; R=none; QROOT=$S/q; DRAFTS_RUN=""; DRAFTS_PROGRESS=0
+    DRAFTS_REMOTE_JOB_HOST=$2
+    . "$HERE/drafts-lib.sh"; T=$S/rjt
+    powershell.exe() { echo "local run"; return 3; }
+    REPO_WIN=x fq_run_job rj1 b.md "$1" 9 logtriage "$S/rj.out"; exit $? )
+}
+mkdir -p "$S/rjt/remote-job"
+printf '#!/bin/bash\necho "repo=$REPO wt=$1 base=$3 turns=$4 n=$#"\nexit 7\n' > "$S/rjt/remote-job/remote-job.sh"
+git init -q "$S/rjrepo" && git -C "$S/rjrepo" -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m one
+rjfull=$(git -C "$S/rjrepo" rev-parse HEAD)
+hook "${rjfull:0:8}" somehost; rc=$?
+[ $rc = 7 ] && [ "$(cat "$S/rj.out")" = "repo=$S/rjrepo wt=cc-fq-rj1 base=$rjfull turns=9 n=4" ] && ok || bad "remote job: rc $rc: $(head -c 200 "$S/rj.out")"
+hook abcdef1 somehost; rc=$?
+[ $rc = 1 ] && grep -q "is not a commit" "$S/rj.out" && ok || bad "remote job, unknown base: rc $rc: $(head -c 200 "$S/rj.out")"
+hook "$rjfull" ""; rc=$?
+[ $rc = 3 ] && [ "$(cat "$S/rj.out")" = "local run" ] && ok || bad "no remote host: rc $rc: $(head -c 200 "$S/rj.out")"
 echo "test-lanes: $pass passed, $fail failed ($SRC)"
 [ $fail -eq 0 ]

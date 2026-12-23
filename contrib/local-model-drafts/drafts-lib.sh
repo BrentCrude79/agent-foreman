@@ -363,6 +363,14 @@ fq_run_job() {
     return $?
   fi
   [ "$DRY" = 1 ] && { echo "dry run without DRAFTS_RUN" > "$out"; return 1; }
+  # A remote job (remote-job/README.md): the whole job runs on DRAFTS_REMOTE_JOB_HOST, with the same arguments.
+  if [ -n "${DRAFTS_REMOTE_JOB_HOST:-}" ]; then
+    # A job may name a short commit; the remote side takes the full hash only.
+    local full; full=$(fq_git -C "$REPO" rev-parse --verify -q "$base^{commit}" 2>/dev/null) ||
+      { echo "the base $base is not a commit in the job's repository; the job was not run" > "$out"; return 1; }
+    REPO="$REPO" bash "$T/remote-job/remote-job.sh" "$WT" "$bfile" "$full" "$turns" ${extra[@]+"${extra[@]}"} > "$out" 2>&1
+    return $?
+  fi
   # REPO_WIN: the job's repository (run_one sets it from the job's repo key).
   powershell.exe -NoProfile -File "$R" -RepoPath "${REPO_WIN:?REPO_WIN is not set}" -BriefFile "$bfile" \
     -Worktree "$WT" -Base "$base" -MaxTurns "$turns" ${extra[@]+"${extra[@]}"} > "$out" 2>&1

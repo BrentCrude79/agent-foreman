@@ -195,29 +195,9 @@ folder that is removed on exit (not after `kill -9` or a power cut).
 No network and no ssh: the two shell tests put fake `ssh` and `scp` first on `PATH` in a `mktemp` folder.
 `test-remote-job.sh` waits the full 120 seconds of one lost-start case.
 
-## Hook for the queue (to add at integration)
+## How the queue uses it
 
-In `drafts-lib.sh`, `fq_run_job`, right before the `powershell.exe -NoProfile -File "$R" ...` call:
-
-```bash
-  # A remote job (remote-job/README.md): the whole job runs on DRAFTS_REMOTE_JOB_HOST, with the same arguments.
-  if [ -n "${DRAFTS_REMOTE_JOB_HOST:-}" ]; then
-    REPO="$REPO" bash "$T/remote-job/remote-job.sh" "$WT" "$B\\$brief" "$base" "$turns" ${extra[@]+"${extra[@]}"} > "$out" 2>&1
-    return $?
-  fi
-```
-
-When `DRAFTS_REMOTE_JOB_HOST` is empty, the job runs as today.
-
-In `drafts.env.example`:
-
-```bash
-# Remote jobs (remote-job/README.md): a local-model job runs wholly on a second Windows machine, next to the model.
-# DRAFTS_REMOTE_JOB_HOST is an ssh host alias (empty = off); DRAFTS_REMOTE_JOB_ROOT an absolute folder there
-# (C:/name/name); DRAFTS_REMOTE_JOB_PYTHON the Python here that checks the returned patch (default DRAFTS_PYTHON);
-# DRAFTS_REMOTE_JOB_POLL the seconds between polls (default 20).
-DRAFTS_REMOTE_JOB_HOST=""
-DRAFTS_REMOTE_JOB_ROOT=""
-DRAFTS_REMOTE_JOB_PYTHON=""
-DRAFTS_REMOTE_JOB_POLL="20"
-```
+`fq_run_job` in `drafts-lib.sh` calls `remote-job.sh` instead of the local `run-model-task.ps1` when
+`DRAFTS_REMOTE_JOB_HOST` is set, with the same worktree name, brief, base, turns and flags. When it is empty, the
+job runs on this machine. Exit 6 and 7 (not started) put the job back in the queue. The settings are in
+`drafts.env.example`.
