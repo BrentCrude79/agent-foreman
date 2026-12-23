@@ -229,7 +229,7 @@ trap cleanup EXIT
 infos() { printf '%s\n' "$1" | LC_ALL=C grep -a -E -x -e 'RJ-INFO .{1,255}' | head -n 20 |
   while IFS= read -r l; do echo "deploy-kit: remote: $(plain "${l#RJ-INFO }")"; done; }
 # The RJ-SUM lines of an answer as "<sha> <path>" sorted by path.
-sumlines() { printf '%s\n' "$1" | LC_ALL=C grep -a -E -x -e 'RJ-SUM [0-9a-f]{64} [A-Za-z0-9._/-]{1,300}' | cut -c8- | LC_ALL=C sort -k2; }
+sumlines() { printf '%s\n' "$1" | LC_ALL=C grep -a -E -x -e 'RJ-SUM [0-9a-f]{64} [A-Za-z0-9._/-]{1,255}' | cut -c8- | LC_ALL=C sort -k2; }
 changes() {  # $1 old sums, $2 new sums: what changed, as lines
   awk 'NR == FNR { old[$2] = $1; next } { seen[$2] = 1; if (!($2 in old)) print "  new:     " $2; else if (old[$2] != $1) print "  changed: " $2 }
        END { for (p in old) if (!(p in seen)) print "  removed: " p }' "$1" "$2"
