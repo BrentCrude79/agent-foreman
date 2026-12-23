@@ -17,7 +17,8 @@ loopback address. A remote test host (ssh, Windows) is optional.
 |---|---|
 | `drafts.env.example` | Settings: copy it to `drafts.env` (not shipped, and ignored by git). The environment wins over the file, except in the shims (see "Settings"). |
 | `drafts-env.sh` | `load_drafts_env` reads `drafts.env` for the bash scripts; `load_drafts_env_literal` reads it, as typed, for the shims. |
-| `drafts_enqueue.py` | Validates one job and writes its `.job` file into `pending/`. No model involved. |
+| `drafts_enqueue.py` | Validates one job and writes its `.job` file into `pending/`; with `--targets FILE`, fans one request out into one job per target (see "Fan-out and fan-in"). No model involved. |
+| `drafts_fanin.py` | Builds one report (`groups/<id>.report.md`) over the jobs of a fan-out group. Read-only except for that file. |
 | `drafts-queue.sh` | The runner: `run`, `combine <tag>`, `status`. Picks jobs, waits for the window, runs the model, grades, continues, tops up. |
 | `drafts-lib.sh` | Helpers the runner and tests share: gated `go`, git without hooks or fsmonitor, worktree checks, hunt checks. |
 | `drafts_gate.py` | The static gate: `check <worktree>` and `shim go\|gofmt`. Fails closed. |
@@ -56,6 +57,10 @@ The runner, the graders and the gate's `check` mode keep environment overrides, 
 | `DRAFTS_WORKTREES` | Worktree roots the gate accepts, separated by `\|`. When empty, the roots derive from `DRAFTS_REPOS` as `<repo>/.claude/worktrees`. No roots refuses everything. |
 | `DRAFTS_PKG_ROOTS` | Top-level folders a job's package may live under, separated by `\|`. |
 | `DRAFTS_SLOW_PKGS` | Packages with slow suites: the model is told to use `-run`; grading treats them as heavy. |
+| `DRAFTS_PROGRESS` | `1` (default): every brief gets a standard section asking for `fq-progress.md` blocks; `0`: no section. |
+| `DRAFTS_REPORT_POINT` | Percent of its turns a job runs with, `50` to `100` (default `85`; `100` turns the report point off; any other value stops the runner at start with one line). |
+| `DRAFTS_REPORT_TURNS` | Turns of a report-only continuation (default `12`). |
+| `DRAFTS_FANOUT` | `on` (default), `areas` or `off`: the shape `drafts_enqueue.py --targets` gives a request. `DRAFTS_FANOUT_<AGENT>` sets it for one lane. |
 | `DRAFTS_PYTHON` | Python 3 (run with `-I`); an absolute path, as the shims require. |
 | `DRAFTS_GO`, `DRAFTS_GOFMT` | The real go and gofmt executables the shims run. The shims refuse without them. |
 | `DRAFTS_GIT` | The real git, by absolute path. The gate, `gate_blocked_files.py` and the runner run git only through it (the runner takes only a `.exe`, and never one inside the repository, also when it looks on `PATH`), the gate from the scripts' folder, never by a bare name (Windows looks for a bare name in the current folder first). The shims refuse without it; elsewhere, when unset, the first `git` in an absolute `PATH` folder is used. |
@@ -116,6 +121,71 @@ holding two pins). Agent names should not contain each other in a way that confu
 30 minutes counts as left by a dead runner, so the machines' clocks must agree within that. The runner lock holds
 `hostname pid`; a lock from another machine is never removed automatically (the runner prints the `rm -rf` to run by
 hand once that runner is gone, and exits 9).
+
+## Progress file and report point
+
+A run may be stopped at any time (turn cap, quiet hours, a game), and a small model that is cut off has usually said
+nothing yet. So every brief the runner hands out is the original plus a standard section (`## Progress file (added by
+the runner)`) asking the model to append a block to `fq-progress.md` in its worktree after each item, case or step:
+`STEP <n>: FOUND <one line>`, `STEP <n>: NOTHING <one line>` or `STEP <n>: DONE <one line>`, then a few lines of
+evidence. The combined brief is written to the run folder (`brief-sent.md`); the original in `briefs/` is never
+changed. A brief that already mentions `fq-progress.md` gets no second section; `DRAFTS_PROGRESS=0` turns the section
+off (the model is then not asked, and a stray file is still handled as below).
+
+Right after every model run, whatever its outcome, the runner copies at most 200000 bytes of the worktree's
+`fq-progress.md` to `runs/<id>/progress.md` (through a `.tmp` file), then removes the original and unstages it. An
+earlier attempt's `progress.md` is dropped first, unless this attempt never started (exit 6 or 7). A symlink is removed,
+never copied or followed; a worktree folder that is itself a symlink is left alone; if the copy fails the original stays
+and a line is logged. The file never reaches a commit (`fq_commit_draft` unstages it first), a patch, the changed-file
+check (`fq_has_changes`) or the fix-test grader's change list. (`run-model-task.ps1` writes its own patch file into the
+state folder after a run, with every file the worktree holds; that patch is for reading, nothing consumes it.)
+
+The report point. Every job except a draft (`dr-*`, which `fq_continue` handles) and except a report-only continuation
+runs with `turns * DRAFTS_REPORT_POINT / 100` turns (rounded down, at least 1; the reduced number is logged). When such
+a job ends at its cap (exit 3, or an `Outcome: max_turns` line the runner wrote) with no usable report, the runner
+queues exactly one report-only continuation `<id>-rpt` (same base, package and repository key; kind `hunt`, or
+`logtriage` in another repository, where nothing else is allowed; `DRAFTS_REPORT_TURNS` turns; first in line). Its brief
+holds the original's `GPL clean room`, non-ASCII and grade lines, an instruction to do no new work and write the report
+from the progress blocks, the original's report section, and the progress blocks (printable ASCII, at most 60000 bytes,
+under a heading that says they are data; they are streamed through `tr` and `head`, never expanded or used as a format).
+The order is: the partial work is committed on `drafts-cut/<id>-<stamp>` (a failed commit holds the job with its worktree
+kept and queues nothing), the brief is written through `.tmp` and `mv`, the job is queued, `runs/<id>/report-cut.txt` names
+the continuation and the branch, the worktree is cleaned up, and the parent moves to `done/`. A crash between two steps
+loses no work and cannot queue twice (a rerun finds `<id>-rpt` and refuses a second). This is not an empty result for the
+stop-after-three counter. The runner refuses, and handles the job as an empty result, when the id would be over 60
+characters, when `<id>-rpt` is already pending, running, done or held, or when the original brief is gone. A report-only
+job is never chained, is not failed for lacking a test file (no replay, no gate-line demand; it must change no file),
+shows as a continuation in `status` and in its `result` log line. If it too comes back empty, the runner writes a
+mechanical report from the parent's `progress.md` with no model call (`FOUND:` from the first `STEP n: FOUND`, else
+`NOTHING: (mechanical, PARTIAL) ...`, the kept branch and its diff stat, the blocks quoted); with no `STEP` block at all
+the job is held as empty. `DRAFTS_REPORT_POINT=100` turns all of this off.
+
+## Fan-out and fan-in
+
+`drafts_enqueue.py --kind hunt|logtriage --id G --brief B.md --base HEX --turns N --targets FILE` turns one request into
+several jobs. FILE is UTF-8 text, one target per line as `<package path><TAB><one-line target>`; blank lines and `#` lines
+are ignored; 1 to 50 targets; each package follows the `--pkg` rules; a control character, a duplicate (same package and
+target) or a target over 300 characters is refused with its line number. `--pkg` and `--targets` are not given together; a
+plain request works as before. The jobs are `G-t01`, `G-t02`, ..., each with its own brief `G-tNN.md` (the original, then
+`## Your one target (added by the enqueuer)`, the package and the target). All or nothing: everything is checked first,
+the briefs and `groups/G.json` (version, id, kind, base, targets with their job ids) are written before any job file
+appears, and what was written is removed if a later write fails. The original brief is never changed.
+
+`DRAFTS_FANOUT` (or `--fanout`) picks the shape, and can be set per lane with `DRAFTS_FANOUT_<AGENT>`:
+
+- `on` (default), for local models: one job per target. A small model covers one thing well and loses the thread when
+  given a list: its context fills with earlier targets, it stops after the first finding, and a cut-off loses every
+  target that was still to come. One target per job finds more, and a cut loses only that target.
+- `areas`, for paid or quota-limited models: targets of the same area (the first two path components of the package)
+  share one job, unrelated areas get their own. Fewer sessions, each with the context of one area.
+- `off`: one job with every target listed in its brief.
+
+`drafts_fanin.py --home DIR --group G` writes `groups/G.report.md` (through a temporary file and a replace): a table of
+target, job and state (found, nothing, held, waiting), then each job's result block in target order (a block over 20000
+characters is cut with a note). A job that has a report-only continuation is represented by it. Exit 0 = complete, 3 =
+some job is still waiting, 1 = bad input. Result text is only ever data: fenced, never executed, never used as a path.
+The runner calls it after a job whose id ends in `-tNN` (and has a group file) finishes or is held; a failure there is
+logged and never affects the job.
 
 ## Continuations, top-up, combine
 
@@ -271,5 +341,6 @@ Run each from this folder with bash. Set `DRAFTS_PYTHON` to a working Python 3 (
     bash test-envh.sh  bash test-gate-shim.sh  bash test-rst-git.sh  bash test-fixtest-remote.sh
     bash test-gate-bypass.sh  bash test-gate-ignored.sh  bash test-gate-note.sh
     bash test-continue.sh  bash test-topup-zero.sh  bash test-ps-guards.sh  bash test-runner-guards.sh
+    bash test-progress.sh  bash test-reportcut.sh  bash test-fanout.sh  python -I test_drafts_fanin.py
     python -I test_remote_grade.py     (add --live only with a real DRAFTS_REMOTE_HOST)
     python -I test_drafts_grade_forbidden.py

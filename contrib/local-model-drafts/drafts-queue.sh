@@ -10,6 +10,9 @@
 # DRAFTS_GRADE DRAFTS_TOPUP DRAFTS_COMBINE DRAFTS_NOW(HHMM) DRAFTS_EPOCH DRAFTS_POLL DRAFTS_RETRY DRAFTS_MAXLOOPS
 # DRAFTS_HEAVY DRAFTS_GATE_LOG DRAFTS_PYTHON DRAFTS_REPO PEAK_LEAD_MIN. Two runners on one queue: DRAFTS_AGENT
 # DRAFTS_FIRST DRAFTS_AGENTS (see drafts.env.example). Tests only: DRAFTS_LOCK_WAIT DRAFTS_HOSTNAME (runner lock).
+# Progress file and report point: DRAFTS_PROGRESS (1 = every brief gets the fq-progress.md section; 0 = off),
+# DRAFTS_REPORT_POINT (50..100, default 85: a job runs with that percent of its turns; 100 = off), DRAFTS_REPORT_TURNS
+# (turns of a report-only continuation, default 12). Fan-out: DRAFTS_FANOUT is read by drafts_enqueue.py.
 set -u
 T=${DRAFTS_TOOLS:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}   # DRAFTS_TOOLS: tests only
 . "$T/drafts-env.sh" || exit 2
@@ -47,6 +50,22 @@ cont_max_value() {
   echo 3
 }
 CONT_MAX=$(cont_max_value)
+# The report point: a job (not a draft, not a report-only continuation) runs with REPORT_POINT percent of its turns, and
+# when it ends at that cap with no report, one report-only continuation is queued. 100 turns the feature off. A value that
+# is not a whole number from 50 to 100 is refused here.
+_re_point='^[0-9]{1,3}$'; REPORT_POINT=${DRAFTS_REPORT_POINT:-85}
+if ! [[ $REPORT_POINT =~ $_re_point ]] || [ $((10#$REPORT_POINT)) -lt 50 ] || [ $((10#$REPORT_POINT)) -gt 100 ]; then
+  echo "DRAFTS_REPORT_POINT must be a whole number from 50 to 100 (100 turns the report point off): '$REPORT_POINT'"; exit 2
+fi
+REPORT_POINT=$((10#$REPORT_POINT))
+# Turns of a report-only continuation: a whole number from 1 to 9999; anything else warns and gives the default 12.
+_re_rt='^[0-9]{1,4}$'; REPORT_TURNS=${DRAFTS_REPORT_TURNS:-12}
+if ! [[ $REPORT_TURNS =~ $_re_rt ]] || [ $((10#$REPORT_TURNS)) -lt 1 ]; then
+  echo "warning: DRAFTS_REPORT_TURNS must be a whole number from 1 to 9999; using default 12" >&2
+  REPORT_TURNS=12
+fi
+REPORT_TURNS=$((10#$REPORT_TURNS))
+CUT_BRANCH=""   # the drafts-cut/ branch fq_save_cutoff made last (empty when it saved nothing)
 QROOT=${DRAFTS_ROOT:-$HOME_DIR/queue}
 # Two runners share one queue: DRAFTS_AGENT names this one (main by default), DRAFTS_FIRST lists the lane
 # classes this agent takes first (S1 S2 S3 = no preference), DRAFTS_AGENTS lists every agent that may pin a job.
@@ -351,6 +370,9 @@ hold_file() {  # $1 = path in pending/running, $2 = reason, $3 = id
     return 1
   fi
   fq_log "held $3: $2"
+  # A held fan-out target changes its group's report (a function the old tests do not load is simply not called).
+  if [ "$(type -t fq_fanin_after)" = function ]; then fq_fanin_after "$3"; fi
+  return 0
 }
 
 # Hold a job that is still in pending/: only if the file is still there (another runner may have claimed it
@@ -453,13 +475,21 @@ run_one() {  # $1 = file name (already parsed: J_*)
   local REPO REPO_WIN; REPO=$(repo_path "$repo"); REPO_WIN=$(repo_win "$repo")
   local RD=$RUNS/$id L
   mkdir -p "$RD"; L=$RD/$id.log
+  CUT_BRANCH=""
   # (pick_job claimed the job already: a job that cannot be claimed is never handed to run_one)
   fq_cleanup_wt "$id"
   local g0; g0=$(gatelines)
   local _agent_suf=""; [ "$AGENT" != main ] && _agent_suf=" agent $AGENT"
   fq_log "start $id ($pkg at $base$( [ "$repo" = "$DEFAULT_REPO" ] || echo ", repository $repo"))$_agent_suf"
-  fq_run_job "$id" "$brief" "$base" "$turns" "$kind" "$L"
+  # The report point: the job runs with a reduced turn cap (fq_report_cap is in drafts-lib.sh; a test that loads run_one
+  # alone does not have it, and the job then runs with all its turns).
+  local runturns=$turns
+  if [ "$(type -t fq_report_cap)" = function ]; then runturns=$(fq_report_cap "$id" "$turns" "${REPORT_POINT:-100}"); fi
+  [ "$runturns" = "$turns" ] || fq_log "$id: report point ${REPORT_POINT}%: runs with $runturns of its $turns turns"
+  fq_run_job "$id" "$brief" "$base" "$runturns" "$kind" "$L"
   local rc=$?
+  # Whatever the outcome, the progress file leaves the worktree first (it never reaches a commit, a patch or a gate).
+  if [ "$(type -t fq_save_progress)" = function ]; then fq_save_progress "$id" "$RD" "$rc"; fi
   fq_log "end $id rc=$rc $(grep -a '^Outcome:' "$L" | tail -1)"
   if [ $rc -eq 8 ]; then
     # Low-memory / yield refusal from run-model-task.ps1: retry later, no attempt counted (EMPTY unchanged).
@@ -497,6 +527,21 @@ run_one() {  # $1 = file name (already parsed: J_*)
   fi
   local got; got=$(fq_got "$kind" "$rc" "$L")
   if [ -z "$got" ]; then
+    # A job cut at its report-point cap with no report gets ONE report-only continuation (not an empty result: the
+    # stop-after-3 counter is not touched). A refusal falls through to the empty-result handling below.
+    if [ "$(type -t fq_report_cut)" = function ] && [ "${REPORT_POINT:-100}" -lt 100 ] && fq_report_applies "$id" && fq_cut_at_cap "$rc" "$L"; then
+      if fq_report_cut "$f" "$id" "$brief" "$base" "$pkg" "$repo"; then return; fi
+    fi
+    # A report-only continuation that came back empty gets a mechanical report from its parent's progress blocks (no
+    # model call); with no STEP block at all it is held as empty, as any job is.
+    case $id in *-rpt)
+      if [ "$(type -t fq_report_mechanical_job)" = function ] && fq_report_mechanical_job "$f" "$id" "$pkg" "$kind"; then
+        EMPTY=$((EMPTY + 1))
+        fq_log "$id came back empty (rc=$rc; $EMPTY in a row); its mechanical report was written from the progress blocks"
+        if [ $EMPTY -ge 3 ]; then fq_log "stop: three empty results in a row; last was $id"; STOPNOW=1; fi
+        return
+      fi ;;
+    esac
     EMPTY=$((EMPTY + 1))
     fq_log "$id came back empty (rc=$rc; $EMPTY in a row)"
     fq_cleanup_wt "$id"
@@ -510,8 +555,17 @@ run_one() {  # $1 = file name (already parsed: J_*)
   EMPTY=0
   # A draft (dr-*, a logtriage job that writes code) that left changes gets the same checks as the test-writing
   # kinds; one that changed nothing has nothing to judge (and may rightly have run no go command).
-  local gated=0
-  if [ "$kind" != logtriage ]; then gated=1
+  local gated=0 rptjob=0 cont=""
+  case $id in *-rpt) rptjob=1; cont=" (report-only continuation of ${id%-rpt})" ;; esac
+  if [ $rptjob = 1 ]; then
+    # A report-only continuation answers in text: no test file, no go command through the gate is asked of it. It must
+    # not change files at all: one that did is held with its worktree kept.
+    if fq_has_changes "$id" "$L"; then
+      fq_log "held: $id (report-only) changed files; worktree kept"
+      hold_file "$QROOT/running/$f" "report-only job changed files; worktree kept" "$id"
+      return
+    fi
+  elif [ "$kind" != logtriage ]; then gated=1
   else case $id in dr-*) fq_has_changes "$id" "$L" && gated=1 ;; esac
   fi
   if [ $gated = 1 ]; then
@@ -550,18 +604,23 @@ run_one() {  # $1 = file name (already parsed: J_*)
   fi
   case $kind in
     hunt)
-      # The game signal is read again right before the replay: a game may have started during the run.
-      gate_check
-      if [ "${GATE_GAME:-0}" = 1 ]; then defer_for_game "$f" "$id" "hunt replay"; return; fi
-      fq_hunt_checks "$id" "$base" "$pkg" "$other" "$tags" "$RD" "$got"
+      if [ $rptjob = 1 ]; then
+        # no replay: the answer is text
+        { echo "== verdict"; echo "$got"; echo "== report-only continuation of ${id%-rpt}: no replay"; } > "$RD/$id.checks"
+      else
+        # The game signal is read again right before the replay: a game may have started during the run.
+        gate_check
+        if [ "${GATE_GAME:-0}" = 1 ]; then defer_for_game "$f" "$id" "hunt replay"; return; fi
+        fq_hunt_checks "$id" "$base" "$pkg" "$other" "$tags" "$RD" "$got"
+      fi
       fq_cleanup_wt "$id"
       mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
-      fq_log "result $id hunt $pkg collected: $(grep -a -E '^(ok|FAIL|--- FAIL)' "$RD/$id.checks" | head -4 | tr '\n' ' ') $got"
+      fq_log "result $id hunt $pkg collected: $(grep -a -E '^(ok|FAIL|--- FAIL)' "$RD/$id.checks" | head -4 | tr '\n' ' ') $got$cont"
       ;;
     logtriage)
       cp "$L" "$RD/report.md"
       mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
-      fq_log "result $id logtriage report at $RD/report.md"
+      fq_log "result $id logtriage report at $RD/report.md$cont"
       fq_continue "$id" "$brief" "$turns" "$pkg" "$RD/report.md" "$repo"
       ;;
     cover|testgap|fixtest)
@@ -588,6 +647,9 @@ fq_commit_draft() {  # $1 id, $2 message
   [ -d "$W" ] || return 1
   fq_wt_git_ok "$W" || { fq_log "$id: its worktree's .git does not point into the repository; not committed"; return 1; }
   local Wg; Wg=$(fq_git -C "$W" rev-parse --show-toplevel 2>/dev/null); [ -n "$Wg" ] && W=$Wg
+  # The model runner stages every file after a run, the progress file included, and the excludes below only keep it out
+  # of what is added: take it out of the index first, so it never reaches the commit.
+  fq_git -C "$W" reset -q HEAD -- fq-progress.md > /dev/null 2>&1 || true
   local -a EXC=(':(exclude)*.out' ':(exclude)*.cov' ':(exclude)*.cover' ':(exclude)*.coverprofile' ':(exclude)fq-progress.md')
   if ! fq_git -C "$W" add -A -- . ${EXC[@]+"${EXC[@]}"} > /dev/null 2>&1; then
     fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
@@ -641,6 +703,7 @@ fq_commit_draft() {  # $1 id, $2 message
 # branch name that exists gets a -2, -3 ... suffix and is never overwritten.
 fq_save_cutoff() {  # $1 id, $2 stamp (date +%Y%m%d-%H%M%S in real runs)
   local id=$1 stamp=${2:-$(date +%Y%m%d-%H%M%S)} sha sha_full W _st _rc _crc
+  CUT_BRANCH=""   # set below when a branch is made (the report point names it)
   W=$(fq_wt_path "$id")
   [ -d "$W" ] || { fq_log "cut-off: $id's worktree is missing; not saved"; return 1; }
   fq_wt_git_ok "$W" || { fq_log "cut-off: $id's worktree's .git does not point into the repository; not saved"; return 1; }
@@ -670,6 +733,7 @@ fq_save_cutoff() {  # $1 id, $2 stamp (date +%Y%m%d-%H%M%S in real runs)
     fq_log "cut-off: $id's work is saved on $cutbranch (commit $sha) but could not be put back as changes; not saved"
     return 1
   fi
+  CUT_BRANCH=$cutbranch
   fq_log "cut-off: $id's partial work saved on $cutbranch (commit $sha)"
   return 0
 }
@@ -735,6 +799,114 @@ fq_continue() {  # $1 id, $2 brief, $3 turns, $4 pkg, $5 report, $6 repo key (de
   else
     fq_log "continuation: $id: queuing $nid failed; chain stopped"
   fi
+}
+
+# ---------- report point ----------
+# A job that ends at its (reduced) turn cap with no usable report gets ONE report-only continuation <id>-rpt: same base,
+# package and repository key, REPORT_TURNS turns, kind hunt (logtriage in another repository, the only kind allowed
+# there), first in line. Its brief carries the first run's progress blocks (untrusted text, kept as data). Order, so that
+# a crash between two steps loses no work and queues nothing twice:
+#   (a) the partial work is committed and kept on drafts-cut/<id>-<stamp> (fq_save_cutoff); a failed commit holds the
+#       job with its worktree kept and queues nothing;
+#   (b) the brief is written through .tmp and mv;  (c) the job is queued by the enqueuer;
+#   (d) report-cut.txt names the continuation (and the kept branch) in the run folder;
+#   (e) the worktree is cleaned up;  (f) the parent job moves to done.
+# A crash after (c) leaves the parent in running/; the restart reruns it, finds <id>-rpt queued and refuses a second one.
+# Returns 0 = handled (queued, or held with the worktree kept); 1 = refused or failed before anything was queued: the
+# caller goes on as for an empty result. args: file name, id, brief, base, pkg, repository key
+fq_report_cut() {
+  local f=$1 id=$2 brief=$3 base=$4 pkg=$5 repo=$6
+  local rid=$id-rpt RD=$RUNS/$id W rkind=hunt cutb where re_id='^[a-z0-9-]+$' rbrief tmp note
+  W=$(fq_wt_path "$id")
+  if [ ${#rid} -gt 60 ] || ! [[ $rid =~ $re_id ]]; then
+    fq_log "$id: no report-only continuation: $rid is not a plain id of at most 60 characters"; return 1
+  fi
+  where=$(fq_job_where "$rid")
+  if [ -n "$where" ]; then fq_log "$id: no report-only continuation: $rid is already in $where/"; return 1; fi
+  case $brief in */*|*..*) brief="" ;; esac
+  if [ -z "$brief" ] || [ ! -f "$BDIR/$brief" ]; then fq_log "$id: no report-only continuation: the original brief is gone"; return 1; fi
+  # (a) A hunt-like kind cut by the turn cap was saved already by run_one (CUT_BRANCH); do not save it twice.
+  if [ -d "$W" ] && [ -z "${CUT_BRANCH:-}" ]; then
+    if ! fq_save_cutoff "$id"; then
+      fq_log "$id: cut at its turn limit and its partial work could not be saved; held, worktree kept, no report-only job queued"
+      hold_file "$QROOT/running/$f" "cut at the turn limit and the partial work could not be saved" "$id"
+      return 0
+    fi
+  fi
+  cutb=${CUT_BRANCH:-}
+  # (b)
+  rbrief=$rid.md; tmp=$BDIR/.$rbrief.tmp
+  if ! fq_report_brief "$BDIR/$brief" "$id" "$RD/progress.md" "$tmp" || ! mv -f "$tmp" "$BDIR/$rbrief" 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null
+    fq_log "$id: could not write the report-only brief; not continued"; return 1
+  fi
+  # (c)
+  [ "$repo" = "$DEFAULT_REPO" ] || rkind=logtriage
+  if ! "$PY" -I "$T/drafts_enqueue.py" --prio 1 --open --kind "$rkind" --id "$rid" --brief "$rbrief" --base "$base" \
+       --turns "$REPORT_TURNS" --pkg "$pkg" --repo "$repo" >> "$LOGFILE" 2>&1; then
+    rm -f "$BDIR/$rbrief" 2>/dev/null
+    fq_log "$id: queuing $rid failed; not continued"; return 1
+  fi
+  # (d)
+  mkdir -p "$RD" 2>/dev/null
+  note=$RD/report-cut.txt
+  if ! { printf 'continuation: %s\n' "$rid"; printf 'branch: %s\n' "${cutb:-none}"; printf 'base: %s\n' "$base"; } > "$note.tmp" 2>/dev/null \
+     || ! mv -f "$note.tmp" "$note" 2>/dev/null; then
+    rm -f "$note.tmp" 2>/dev/null
+    fq_log "$id: could not write report-cut.txt ($rid is queued anyway)"
+  fi
+  # (e) (f)
+  fq_cleanup_wt "$id"
+  mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
+  fq_log "$id: cut at its turn limit with no report; queued $rid (report only, $REPORT_TURNS turns, first in line); partial work: ${cutb:-none}"
+  return 0
+}
+
+# A report-only continuation (<id>-rpt) that came back empty: a mechanical report from its parent's progress blocks, no
+# model call (fq_mechanical_report, drafts-lib.sh). The job is collected into done/ with the report in its run folder
+# (report.md). Returns 1 when the parent left no STEP block at all: nothing is written and the caller holds the job as
+# empty, as for any job. args: file name, id, pkg, kind
+fq_report_mechanical_job() {
+  local f=$1 id=$2 pkg=$3 kind=$4 parent=${2%-rpt} RD=$RUNS/$2 PD=$RUNS/${2%-rpt}
+  local branch="" statf="" b verdict re_cut='^drafts-cut/[a-z0-9-]+-[0-9]{8}-[0-9]{6}(-[0-9]+)?$'
+  if [ -f "$PD/report-cut.txt" ] && [ ! -L "$PD/report-cut.txt" ]; then
+    b=$(sed -n 's/^branch: //p' "$PD/report-cut.txt" | head -n 1 | tr -d '\r')
+    if [[ $b =~ $re_cut ]]; then branch=$b; fi
+  fi
+  mkdir -p "$RD"
+  if [ -n "$branch" ]; then
+    statf=$RD/.diffstat.tmp
+    fq_git -C "$REPO" show --stat --format= --no-ext-diff "$branch" 2>/dev/null | head -n 60 > "$statf"
+  fi
+  if ! fq_mechanical_report "$parent" "$PD/progress.md" "$branch" "$statf" "$RD/report.md.tmp"; then
+    rm -f "$RD/report.md.tmp" ${statf:+"$statf"}
+    return 1
+  fi
+  [ -z "$statf" ] || rm -f "$statf"
+  if ! mv -f "$RD/report.md.tmp" "$RD/report.md" 2>/dev/null; then
+    rm -f "$RD/report.md.tmp"; fq_log "$id: could not write the mechanical report; held as empty"; return 1
+  fi
+  verdict=$(head -n 1 "$RD/report.md")
+  { echo "== verdict"; echo "$verdict"; echo "== mechanical report from the progress blocks of $parent (no replay)"; } > "$RD/$id.checks"
+  fq_cleanup_wt "$id"
+  mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
+  fq_log "result $id $kind $pkg collected (mechanical report, PARTIAL; report-only continuation of $parent): $verdict"
+  return 0
+}
+
+# ---------- fan-in ----------
+# After a fan-out target (<group>-tNN, or its report-only continuation <group>-tNN-rpt) that has a group file has finished
+# or been held, the group's report is rebuilt (drafts_fanin.py; safe to run at any time). A failure is logged and never
+# touches the job. $2 = done: act only when the job is in done/ (the main loop asks that way; hold_file does not).
+fq_fanin_after() {  # $1 id, $2 (optional) required folder
+  local id=${1%-rpt} gid re='^(.+)-t[0-9]{2}$'
+  [[ $id =~ $re ]] || return 0
+  gid=${BASH_REMATCH[1]}
+  [ -f "$HOME_DIR/groups/$gid.json" ] || return 0
+  if [ -n "${2:-}" ] && [ "$(fq_job_where "$1")" != "$2" ]; then return 0; fi
+  "$PY" -I "$T/drafts_fanin.py" --home "$HOME_DIR" --queue "$QROOT" --runs "$RUNS" --group "$gid" >> "$LOGFILE" 2>&1
+  case $? in 0|3) ;; *) fq_log "fan-in for group $gid failed; the job is not affected" ;; esac
+  return 0
 }
 
 # ---------- top-up (filler) ----------
@@ -808,7 +980,11 @@ cmd_status() {
   p=$(pending_names | wc -l | tr -d " "); r=$(ls "$QROOT/running" 2>/dev/null | grep -c '\.job$')   # the .agent markers beside the jobs are not jobs
   h=$(ls "$QROOT/held" 2>/dev/null | wc -l | tr -d " "); d=$(ls "$QROOT/done" 2>/dev/null | wc -l | tr -d " ")
   echo "pending $p, running $r, held $h, done $d"
-  echo "next: $(pending_names | head -1)"
+  local nx cn; nx=$(pending_names | head -1)
+  # A report-only continuation (<id>-rpt) is marked, and counted when any is pending.
+  case $nx in *-rpt.job) echo "next: $nx (report-only continuation of $(basename "${nx#*-*-*-}" .job | sed 's/-rpt$//'))" ;; *) echo "next: $nx" ;; esac
+  cn=$(pending_names | grep -c -- '-rpt\.job$')
+  [ "${cn:-0}" -eq 0 ] || echo "report-only continuations pending: $cn"
   [ -f "$STOPFILE" ] && echo "STOP file present"
   gate_check; echo "gate: ${GATE_JSON:-none} (rc=$GATE_RC)"
 }
@@ -942,6 +1118,8 @@ cmd_run() {
     if late; then log_once "$(late_msg)"; fq_sleep "$POLL"; continue; fi
     if pick_job; then
       run_one "$PICK"
+      _fid=${PICK#*-*-*-}; _fid=${_fid%.job}
+      fq_fanin_after "$_fid" done   # a held job triggers it in hold_file
     else
       fq_sleep "$POLL"
     fi
