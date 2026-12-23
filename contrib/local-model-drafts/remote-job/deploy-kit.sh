@@ -226,7 +226,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-infos() { printf '%s\n' "$1" | LC_ALL=C grep -a -E -x -e 'RJ-INFO .{1,300}' | head -n 20 |
+infos() { printf '%s\n' "$1" | LC_ALL=C grep -a -E -x -e 'RJ-INFO .{1,255}' | head -n 20 |
   while IFS= read -r l; do echo "deploy-kit: remote: $(plain "${l#RJ-INFO }")"; done; }
 # The RJ-SUM lines of an answer as "<sha> <path>" sorted by path.
 sumlines() { printf '%s\n' "$1" | LC_ALL=C grep -a -E -x -e 'RJ-SUM [0-9a-f]{64} [A-Za-z0-9._/-]{1,300}' | cut -c8- | LC_ALL=C sort -k2; }
@@ -241,7 +241,7 @@ if [ $MODE = check ]; then
   if answer "$o" 'RJ-KIT (missing|differs)' > /dev/null; then
     echo "deploy-kit: the remote kit differs from this one (its remote-job.ps1 is missing or different)"; exit 3
   fi
-  line=$(answer "$o" 'RJ-KITSUM ([0-9a-f]{64}|NONE|FAIL .{1,300})') || { echo "deploy-kit: no answer from the remote"; exit 3; }
+  line=$(answer "$o" 'RJ-KITSUM ([0-9a-f]{64}|NONE|FAIL .{1,255})') || { echo "deploy-kit: no answer from the remote"; exit 3; }
   if [ "$line" = "RJ-KITSUM $KITSUM" ]; then echo "deploy-kit: the remote kit matches this one ($nfiles files)"; exit 0; fi
   echo "deploy-kit: the remote kit differs from this one: $(plain "${line#RJ-KITSUM }" | cut -c1-80)"
   sumlines "$o" > "$TMP/old.sums"
@@ -252,7 +252,7 @@ fi
 # 1. the root: ours (or new and empty, then marked), no lock; a fresh kit-new made there
 o=$(rcall 120 "$(fill "$MK_T")")
 infos "$o"
-line=$(answer "$o" 'RJ-MK (OK|BUSY|FAIL .{1,300})') || line=""
+line=$(answer "$o" 'RJ-MK (OK|BUSY|FAIL .{1,255})') || line=""
 case $line in
   "RJ-MK OK") NEWMADE=1 ;;
   "RJ-MK BUSY") echo "deploy-kit: a remote job holds the lock; not deployed (try again when it ends)"; exit 6 ;;
@@ -265,7 +265,7 @@ if ! timeout 1800 scp "${SSHO[@]}" -r "$STAGE"/* "$HOST:$RROOT/$NEW/" < /dev/nul
 fi
 # 3. the copy's sums, by its own (checked) remote-job.ps1
 o=$(boot 300 "$NEW" kitsum "$NEW")
-line=$(answer "$o" 'RJ-KITSUM ([0-9a-f]{64}|NONE|FAIL .{1,300})') || line=""
+line=$(answer "$o" 'RJ-KITSUM ([0-9a-f]{64}|NONE|FAIL .{1,255})') || line=""
 if [ "$line" != "RJ-KITSUM $KITSUM" ]; then
   echo "deploy-kit: the copies on the remote differ from these; not deployed: $(plain "${line:-no answer}" | cut -c1-120)"
   sumlines "$o" > "$TMP/new.sums"
@@ -274,18 +274,18 @@ if [ "$line" != "RJ-KITSUM $KITSUM" ]; then
 fi
 o=$(boot 300 "$NEW" kitsum '')
 : > "$TMP/old.sums"
-case $(answer "$o" 'RJ-KITSUM ([0-9a-f]{64}|NONE|FAIL .{1,300})') in
+case $(answer "$o" 'RJ-KITSUM ([0-9a-f]{64}|NONE|FAIL .{1,255})') in
   "RJ-KITSUM NONE") ;;
-  "RJ-KITSUM FAIL "*) echo "deploy-kit: the old kit could not be summed (it is replaced anyway): $(plain "$(answer "$o" 'RJ-KITSUM FAIL .{1,300}' | cut -c16-)")" ;;
+  "RJ-KITSUM FAIL "*) echo "deploy-kit: the old kit could not be summed (it is replaced anyway): $(plain "$(answer "$o" 'RJ-KITSUM FAIL .{1,255}' | cut -c16-)")" ;;
   *) sumlines "$o" > "$TMP/old.sums" ;;
 esac
 # 4. the swap: your <root>/drafts.env (and the gate's log, when it lives in the kit) go into the new kit on the
 # remote; kit -> kit-old-<random>, kit-new -> kit (put back if the second rename fails), the sums checked again,
 # the old one removed.
 o=$(boot 600 "$NEW" swap "$NEW")
-printf '%s\n' "$o" | LC_ALL=C grep -a -E -x -e 'RJ-DEPLOY NOTE .{1,300}' | while IFS= read -r l; do echo "deploy-kit: $(plain "${l#RJ-DEPLOY NOTE }")"; done
-warn=$(printf '%s\n' "$o" | LC_ALL=C grep -a -E -x -e 'RJ-DEPLOY WARN .{1,300}' | head -n 1)
-line=$(answer "$o" 'RJ-DEPLOY (OK|BUSY .{1,300}|FAIL .{1,300})') || line=""
+printf '%s\n' "$o" | LC_ALL=C grep -a -E -x -e 'RJ-DEPLOY NOTE .{1,255}' | while IFS= read -r l; do echo "deploy-kit: $(plain "${l#RJ-DEPLOY NOTE }")"; done
+warn=$(printf '%s\n' "$o" | LC_ALL=C grep -a -E -x -e 'RJ-DEPLOY WARN .{1,255}' | head -n 1)
+line=$(answer "$o" 'RJ-DEPLOY (OK|BUSY .{1,255}|FAIL .{1,255})') || line=""
 case $line in
   "RJ-DEPLOY OK") SWAPPED=1 ;;
   "RJ-DEPLOY BUSY "*) echo "deploy-kit: a remote job started meanwhile; not deployed"; exit 6 ;;
@@ -294,7 +294,7 @@ case $line in
 esac
 # 5. the kit in place, summed again by its own remote-job.ps1
 o=$(boot 300 kit kitsum '')
-if [ "$(answer "$o" 'RJ-KITSUM ([0-9a-f]{64}|NONE|FAIL .{1,300})')" != "RJ-KITSUM $KITSUM" ]; then
+if [ "$(answer "$o" 'RJ-KITSUM ([0-9a-f]{64}|NONE|FAIL .{1,255})')" != "RJ-KITSUM $KITSUM" ]; then
   echo "deploy-kit: after the swap the remote kit does not match this one: run deploy-kit.sh again"; exit 3
 fi
 echo "deploy-kit: deployed $nfiles files to the remote kit; all match"

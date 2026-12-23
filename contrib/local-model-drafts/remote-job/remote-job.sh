@@ -199,13 +199,13 @@ kit_note() {
   elif answer "$1" 'RJ-KIT differs' > /dev/null; then echo "the remote's remote-job.ps1 differs from this one (run deploy-kit.sh)"
   else echo "no answer from the remote"; fi
 }
-infos() { printf '%s\n' "$1" | LC_ALL=C grep -a -E -x -e 'RJ-INFO .{1,300}' | head -n 20 |
+infos() { printf '%s\n' "$1" | LC_ALL=C grep -a -E -x -e 'RJ-INFO .{1,255}' | head -n 20 |
   while IFS= read -r l; do say "remote: $(plain "${l#RJ-INFO }")"; done; }
 # Frees the remote lock when this run holds it and the job does not run there. 0 = freed (or never held).
 release_lock() {
   local o line=""
   [ "$LOCKED" = 1 ] || return 0
-  o=$(rps 120 release) && line=$(answer "$o" 'RJ-RELEASE (OK|OK none|BUSY|FAIL .{1,300})')
+  o=$(rps 120 release) && line=$(answer "$o" 'RJ-RELEASE (OK|OK none|BUSY|FAIL .{1,255})')
   case $line in "RJ-RELEASE OK"|"RJ-RELEASE OK none") LOCKED=0; return 0 ;; esac
   return 1
 }
@@ -240,7 +240,7 @@ trap on_signal INT TERM HUP
 out=$(rps 300 prep); src=$?
 infos "$out"
 line=""
-[ $src = 0 ] && line=$(answer "$out" 'RJ-PREP (OK|BUSY .{1,300}|FAIL .{1,300})')
+[ $src = 0 ] && line=$(answer "$out" 'RJ-PREP (OK|BUSY .{1,255}|FAIL .{1,255})')
 case $line in
   "RJ-PREP OK") LOCKED=1 ;;
   "RJ-PREP BUSY "*) not_started 6 "another remote job is running ($(plain "${line#RJ-PREP BUSY }")); one job at a time" ;;
@@ -254,7 +254,7 @@ rcp 300 "$TMP/brief.md" "$HOST:$RJ/brief.md" || not_started 7 "the brief could n
 has_commit() {
   local o
   o=$(rps 900 has) || return 1
-  [ "$(answer "$o" 'RJ-HAS (commit|none|FAIL .{1,300})')" = "RJ-HAS commit" ]
+  [ "$(answer "$o" 'RJ-HAS (commit|none|FAIL .{1,255})')" = "RJ-HAS commit" ]
 }
 # One bundle of the base's history only: the one ref refs/remote-job/tip/<name>-<token>, less what the remote has
 # (the newest 50 done refs), or (full) everything the base reaches.
@@ -282,7 +282,7 @@ sync_base() {
       return 1
     fi
     line=""
-    o=$(rps 900 fetch) && line=$(answer "$o" 'RJ-FETCH (OK|FAIL .{1,300})')
+    o=$(rps 900 fetch) && line=$(answer "$o" 'RJ-FETCH (OK|FAIL .{1,255})')
     if [ "$line" = "RJ-FETCH OK" ] && has_commit; then
       lgit -C "$REPO" update-ref "$REF/done/$SHA" "$SHA"
       say "base ${SHA:0:12} synced ($kind bundle, $(fsize "$TMP/sync.bundle") bytes)"
@@ -310,7 +310,7 @@ poll() {  # one poll: DONE <code> | RUNNING | STARTING | DEAD | NONE; fails when
 }
 out=$(rps 180 start); src=$?
 line=""
-[ $src = 0 ] && line=$(answer "$out" 'RJ-START (OK [0-9]{1,10}|BUSY .{1,300}|FAIL .{1,300})')
+[ $src = 0 ] && line=$(answer "$out" 'RJ-START (OK [0-9]{1,10}|BUSY .{1,255}|FAIL .{1,255})')
 case $line in
   "RJ-START OK "*) STARTED=1; say "started (launcher process ${line#RJ-START OK })" ;;
   "RJ-START BUSY "*) not_started 6 "another remote job is running; one job at a time" ;;
@@ -385,7 +385,7 @@ ENDED=1
 COUT=""
 collect() {
   local o line=""
-  o=$(rps 600 collect $cx) && line=$(answer "$o" 'RJ-COLLECT (OK|FAIL .{1,300})')
+  o=$(rps 600 collect $cx) && line=$(answer "$o" 'RJ-COLLECT (OK|FAIL .{1,255})')
   COUT=$o
   [ "$line" = "RJ-COLLECT OK" ]
 }
@@ -396,11 +396,11 @@ if [ $collected = 1 ]; then
   OUTD=$(answer "$COUT" 'RJ-OUT out-[0-9a-f]{16}') && OUTD=${OUTD#RJ-OUT } || { OUTD=""; collected=0; }
 fi
 if [ $collected = 0 ]; then
-  why=$(answer "$COUT" 'RJ-COLLECT FAIL .{1,300}') || why="no answer"
+  why=$(answer "$COUT" 'RJ-COLLECT FAIL .{1,255}') || why="no answer"
   note "the collect failed ($(plain "${why#RJ-COLLECT FAIL }")); the job's work is only on the remote ($RJDESC)"
 fi
 infos "$COUT"
-printf '%s\n' "$COUT" | LC_ALL=C grep -a -E -x -e 'RJ-NOTE .{1,400}' > "$TMP/notes"
+printf '%s\n' "$COUT" | LC_ALL=C grep -a -E -x -e 'RJ-NOTE .{1,255}' > "$TMP/notes"
 k=0
 while IFS= read -r l && [ $k -lt 20 ]; do note "remote: $(plain "${l#RJ-NOTE }")"; k=$((k + 1)); done < "$TMP/notes"
 [ "$(fsize "$TMP/notes")" -gt 0 ] && [ $(( $(wc -l < "$TMP/notes") )) -gt 20 ] && note "more remote notes"
@@ -476,7 +476,7 @@ drop = dict((c, None) for c in list(range(0, 9)) + list(range(10, 32)) + [127] +
 out = ["[remote] " + l.translate(drop)[:2000] + chr(10) for l in t.split(chr(10)) if l.strip()]
 open(sys.argv[2], "a", encoding="utf-8", newline="").write("".join(out))
 ' "$TMP/gate.raw" "$GATE_LOG"; }; then note "the remote gate lines could not be added to $GATE_LOG"; fi ;;
-    1) answer "$COUT" 'RJ-NOTE the gate.{1,400}' > /dev/null || note "the gate's new lines were not offered" ;;
+    1) answer "$COUT" 'RJ-NOTE the gate.{1,255}' > /dev/null || note "the gate's new lines were not offered" ;;
     2) note "the gate's new lines are over 1 MB; not copied" ;;
     *) note "the gate's new lines could not be copied back (or their size or SHA-256 differs)" ;;
   esac
@@ -504,7 +504,7 @@ fi
 
 # The patch: no work made (NONE), work expected but not obtained (LOST), or a patch of N bytes.
 work=lost
-pl=""; [ $collected = 1 ] && pl=$(answer "$COUT" 'RJ-PATCH (NONE|LOST .{1,300}|[0-9]{1,12})')
+pl=""; [ $collected = 1 ] && pl=$(answer "$COUT" 'RJ-PATCH (NONE|LOST .{1,255}|[0-9]{1,12})')
 case $pl in
   "RJ-PATCH NONE") work=none ;;
   "RJ-PATCH LOST "*) note "the job's patch was expected but not obtained ($(plain "${pl#RJ-PATCH LOST }")); its work is only on the remote ($RJDESC)" ;;
@@ -602,7 +602,7 @@ fi
 case $how in done) ;; *) rc=8 ;; esac
 if [ -z "$notes" ] && { [ -n "$applied" ] || [ "$work" = none ]; }; then
   line=""
-  out=$(rps 300 clean) && line=$(answer "$out" 'RJ-CLEAN (OK|BUSY|FAIL .{1,300})')
+  out=$(rps 300 clean) && line=$(answer "$out" 'RJ-CLEAN (OK|BUSY|FAIL .{1,255})')
   if [ "$line" = "RJ-CLEAN OK" ]; then LOCKED=0
   else
     note "the remote job folder was not cleaned ($(plain "${line:-no answer}")); it is on the remote ($RJDESC)"
