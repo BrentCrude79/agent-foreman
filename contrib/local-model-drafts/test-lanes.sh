@@ -35,6 +35,9 @@ echo "Outcome: ok"
 exit 0
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$S/grade.sh"
+# A plain (non-draft) logtriage job is a read-only review: the runner collects it into done/ only when the log ends with
+# an Outcome ok line and the final message has a verdict line, so the slow stub gives one (the claim-race job below).
+sed 's/^echo "Outcome: ok"/echo "Verdict: ACCEPT"; echo "Outcome: ok"/' "$S/slowrun.sh" > "$S/slowrun.tmp" && mv "$S/slowrun.tmp" "$S/slowrun.sh"
 chmod +x "$S/wgate.sh" "$S/run.sh" "$S/slowrun.sh" "$S/grade.sh"
 export DRAFTS_HOME="$S/h" DRAFTS_ROOT="$S/q" DRAFTS_RUNS="$S/runs" DRAFTS_BRIEFS="$S/b" DRAFTS_STATE="$S/st"
 export DRAFTS_REPOS="main=$S/repo" DRAFTS_GATE="$S/wgate.sh" DRAFTS_RUN="$S/run.sh" DRAFTS_GRADE="$S/grade.sh"

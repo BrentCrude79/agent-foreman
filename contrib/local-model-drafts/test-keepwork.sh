@@ -43,9 +43,10 @@ cont() { fq_continue "$1" b.md 60 internal/a "$S/report.md" main; }
 : > "$LOGFILE"
 # CG-6: chain limit (default 3 in the runner; set here to pin the boundary) and pin preservation.
 CONT_MAX=3
-# n=3 is past the limit: held, with a clear log line, nothing enqueued.
+# n=3 is past the limit: not continued, with a clear log line saying the job is done (run_one has moved it to done/ before
+# fq_continue runs), nothing enqueued.
 mkwt dr-k3; cont dr-k3
-lastlog | grep -q "chain limit" && lastlog | grep -q "held" && ok || bad "CG-6 chain limit not held: $(lastlog)"
+lastlog | grep -q "chain limit" && lastlog | grep -q "done: not continued" && ! lastlog | grep -q "held" && ok || bad "CG-6 chain limit line should say the job is done, not held: $(lastlog)"
 grep -q -- "--id dr-k3-k4" "$CALLS" 2>/dev/null && bad "CG-6 past-limit job enqueued" || ok
 # a root job continues, and a pinned root keeps its pin in the continuation id.
 mkwt dr-pin-b-1; W=$(fq_wt_path dr-pin-b-1); printf 'package a\n\nfunc P() int { return 9 }\n' > "$W/internal/a/p.go"
@@ -123,11 +124,13 @@ printf 'cover\n' > "$W/internal/a/x.out"; printf 'prog\n' > "$W/fq-progress.md"
 fq_commit_draft c12 "commit c12" && ok || bad "CG-12 clean commit failed: $(lastlog)"
 [ "$(git -C "$W" show --name-only --format= HEAD)" = "internal/a/k.go" ] && ok || bad "CG-12 commit content: $(git -C "$W" show --name-only --format= HEAD)"
 [ -f "$W/internal/a/x.out" ] && [ -f "$W/fq-progress.md" ] && ok || bad "CG-12 coverage or progress file was committed or removed"
+DRY=1   # the FQ_COMMIT_HOOK test seam is honoured in dry/test mode only (K3)
 mkwt c12b; W=$(fq_wt_path c12b); head0=$(git -C "$W" rev-parse HEAD)
 printf 'package a\n\nfunc L() int { return 2 }\n' > "$W/internal/a/l.go"
 FQ_COMMIT_HOOK='printf "package a\n\nfunc M() int { return 3 }\n" > "$(fq_wt_path c12b)/internal/a/m.go"' fq_commit_draft c12b "commit c12b" && bad "CG-12 staged change after gate was committed" || ok
 [ "$(git -C "$W" rev-parse HEAD)" = "$head0" ] && ok || bad "CG-12 refused commit still committed"
 grep -q "staged file set changed after the gate judged it" "$LOGFILE" && ok || bad "CG-12 staged-change log missing: $(lastlog)"
+DRY=0
 mkwt c12c; W=$(fq_wt_path c12c); head0=$(git -C "$W" rev-parse HEAD)
 printf 'package a\n\nimport "os"\n\nfunc N() { _ = os.Unsetenv("X") }\n' > "$W/internal/a/n.go"
 fq_commit_draft c12c "commit c12c" && bad "CG-12 gate-refused file was committed" || ok

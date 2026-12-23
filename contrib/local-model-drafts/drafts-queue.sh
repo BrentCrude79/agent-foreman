@@ -35,11 +35,18 @@ PKG_ROOTS=${DRAFTS_PKG_ROOTS:-internal|cmd}   # top-level folders a job's packag
 # It becomes part of the job-field patterns, so it must be plain folder names: refused otherwise.
 _re_roots='^[A-Za-z0-9_-]+([|][A-Za-z0-9_-]+)*$'
 [[ $PKG_ROOTS =~ $_re_roots ]] || { echo "DRAFTS_PKG_ROOTS must be folder names separated by | (letters, digits, _ and -): '$PKG_ROOTS'"; exit 2; }
-CONT_MAX=${DRAFTS_CHAIN_MAX:-3}   # continuation links per draft (DRAFTS_CHAIN_MAX, default 3)
-if ! [[ $CONT_MAX =~ ^[0-9]+$ ]] || [ $((10#$CONT_MAX)) -lt 1 ] || [ $((10#$CONT_MAX)) -gt 99 ]; then
-  echo "warning: DRAFTS_CHAIN_MAX must be a positive integer up to 99; using default 3" >&2
-  CONT_MAX=3
-fi
+# The chain limit (continuation links per draft): DRAFTS_CHAIN_MAX, default 3. DRAFTS_CONT_MAX is read as a second
+# name when DRAFTS_CHAIN_MAX is unset. It must be a positive integer up to 99; anything else warns on stderr and gives
+# the default. Prints the value.
+cont_max_value() {
+  local name=DRAFTS_CHAIN_MAX raw=${DRAFTS_CHAIN_MAX:-} re='^0*([1-9][0-9]?)$'
+  if [ -z "$raw" ] && [ -n "${DRAFTS_CONT_MAX:-}" ]; then name=DRAFTS_CONT_MAX; raw=$DRAFTS_CONT_MAX; fi
+  if [ -z "$raw" ]; then echo 3; return 0; fi
+  if [[ $raw =~ $re ]]; then echo "${BASH_REMATCH[1]}"; return 0; fi
+  echo "warning: $name must be a positive integer up to 99; using default 3" >&2
+  echo 3
+}
+CONT_MAX=$(cont_max_value)
 QROOT=${DRAFTS_ROOT:-$HOME_DIR/queue}
 # Two runners share one queue: DRAFTS_AGENT names this one (main by default), DRAFTS_FIRST lists the lane
 # classes this agent takes first (S1 S2 S3 = no preference), DRAFTS_AGENTS lists every agent that may pin a job.
@@ -419,6 +426,23 @@ poll_grader() { [ -n "$GPID" ] && ! kill -0 "$GPID" 2>/dev/null && finalize_grad
 
 # ---------- one job ----------
 EMPTY=0; STOPNOW=0
+
+# A game shows right before a grader or a hunt replay would start. The job is not finished: its worktree is not
+# deleted and it does not go to done/. Its work is saved on drafts-cut/ first (the next start of the job removes the
+# worktree), then the job goes back to pending. A work that cannot be saved holds the job, worktree kept.
+# args: file name, id, what is deferred
+defer_for_game() {
+  local f=$1 id=$2 what=$3
+  if ! fq_save_cutoff "$id"; then
+    fq_log "game signal on: $id's $what deferred, but its work could not be saved; held, worktree kept"
+    hold_file "$QROOT/running/$f" "game signal on and the work could not be saved" "$id"
+    return 0
+  fi
+  fq_log "game signal on: $id's $what deferred; work saved, worktree kept, job back to pending"
+  requeue_job "$f"
+  return 0
+}
+
 run_one() {  # $1 = file name (already parsed: J_*)
   local f=$1 id=$J_id kind=$J_kind brief=$J_brief base=$J_base turns=$J_turns pkg=$J_pkg other=$J_other
   local tags=$J_tags files=$J_files re=$J_re repo=$J_repo
@@ -436,8 +460,17 @@ run_one() {  # $1 = file name (already parsed: J_*)
   fq_log "end $id rc=$rc $(grep -a '^Outcome:' "$L" | tail -1)"
   if [ $rc -eq 8 ]; then
     # Low-memory / yield refusal from run-model-task.ps1: retry later, no attempt counted (EMPTY unchanged).
-    # Save any partial work before the cleanup below, so the retry does not throw it away.
-    fq_save_cutoff "$id" || fq_log "low memory / yield (exit 8): $id's partial work could not be saved; going back to pending unchanged"
+    # Partial work is saved BEFORE the cleanup below, which removes the worktree and its branch. A save that fails
+    # while a worktree is there holds the job with the worktree kept: the cleanup never runs over unsaved work.
+    # (No worktree at all means the run was refused before it started: nothing to save.)
+    if ! fq_save_cutoff "$id"; then
+      if [ -d "$(fq_wt_path "$id")" ]; then
+        fq_log "low memory / yield (exit 8): $id's partial work could not be saved; held, worktree kept, not rerun"
+        hold_file "$QROOT/running/$f" "low-memory exit and the partial work could not be saved" "$id"
+        return
+      fi
+      fq_log "low memory / yield (exit 8): $id has no worktree; nothing was saved"
+    fi
     fq_log "low memory / yield (exit 8): $id goes back to pending unchanged, retry later, no attempt counted; next try in ${RETRY}s (a game signal must stay quiet for 10 minutes)"
     fq_cleanup_wt "$id"; requeue_job "$f"
     fq_sleep "$RETRY"; return
@@ -499,8 +532,8 @@ run_one() {  # $1 = file name (already parsed: J_*)
       return
     fi
   fi
-  # Read-only review (CG-9): a non-draft logtriage job is collected only when fq_review_ok says so,
-  # whether or not it changed files; anything else is held with the reason.
+  # Read-only review (CG-9): a non-draft logtriage job is collected only when fq_review_ok says so, always: a run
+  # that changed files is held with fq_review_ok's reason ("changes in the worktree"), not skipped past it.
   if [ "$kind" = logtriage ]; then
     case $id in dr-*) ;; *)
       local reason
@@ -514,11 +547,9 @@ run_one() {  # $1 = file name (already parsed: J_*)
   fi
   case $kind in
     hunt)
+      # The game signal is read again right before the replay: a game may have started during the run.
       gate_check
-      if [ "${GATE_GAME:-0}" = 1 ]; then
-        fq_log "game signal on: $id's hunt replay deferred; worktree kept, job back to pending"
-        requeue_job "$f"; return
-      fi
+      if [ "${GATE_GAME:-0}" = 1 ]; then defer_for_game "$f" "$id" "hunt replay"; return; fi
       fq_hunt_checks "$id" "$base" "$pkg" "$other" "$tags" "$RD" "$got"
       fq_cleanup_wt "$id"
       mv "$QROOT/running/$f" "$QROOT/done/$f"; rm -f "$QROOT/running/$f.agent"
@@ -533,10 +564,7 @@ run_one() {  # $1 = file name (already parsed: J_*)
     cover|testgap|fixtest)
       finalize_grader        # at most one grader at a time
       gate_check
-      if [ "${GATE_GAME:-0}" = 1 ]; then
-        fq_log "game signal on: $id's grading deferred; worktree kept, job back to pending"
-        requeue_job "$f"; return
-      fi
+      if [ "${GATE_GAME:-0}" = 1 ]; then defer_for_game "$f" "$id" "grading"; return; fi
       local W; W=$(fq_wt_path "$id")
       ( fq_grade_cmd "$kind" "$id" "$pkg" "$files" "$re" "$(cover_json_for "$id")" "$W" "$RD" ) > "$RD/$id.gradelog" 2>&1 &
       GPID=$!; GID=$id; GKIND=$kind; GRD=$RD; GFILE=$QROOT/running/$f; GPKG=$pkg; GBASE=$base
@@ -546,9 +574,11 @@ run_one() {  # $1 = file name (already parsed: J_*)
 }
 
 # ---------- commit a finished draft (CG-12) ----------
-# Stage first, then gate the worktree, then refuse unless the files on disk still equal the staged ones.
-# Coverage outputs and the progress file stay out, with pathspec excludes at add time.
-# Returns 0 = committed, 1 = refused, 2 = the safety gate refused a file.
+# Stage FIRST (coverage outputs and the progress file are left out by pathspec excludes at add time, never staged and
+# unstaged again), then gate the worktree, then refuse unless the files on disk still equal the staged ones: no
+# unstaged change and no untracked file. A refusal unstages everything.
+# Returns 0 = committed, 1 = refused or failed, 2 = the safety gate refused a file, 3 = nothing to commit (a clean
+# tree, or only files that are left out).
 fq_commit_draft() {  # $1 id, $2 message
   local id=$1 msg=${2:-"Draft $1 (ran out of turns; a continuation follows; never merged as is)"}
   local W; W=$(fq_wt_path "$id")
@@ -556,21 +586,28 @@ fq_commit_draft() {  # $1 id, $2 message
   fq_wt_git_ok "$W" || { fq_log "$id: its worktree's .git does not point into the repository; not committed"; return 1; }
   local Wg; Wg=$(fq_git -C "$W" rev-parse --show-toplevel 2>/dev/null); [ -n "$Wg" ] && W=$Wg
   local -a EXC=(':(exclude)*.out' ':(exclude)*.cov' ':(exclude)*.cover' ':(exclude)*.coverprofile' ':(exclude)fq-progress.md')
-  fq_git -C "$W" add -A -- . "${EXC[@]}" > /dev/null 2>&1 || return 1
-  fq_git -C "$W" diff --cached --quiet && return 1
-  # No symlinks or gitlinks, and no .gitmodules or .gitattributes, among the staged entries.
+  if ! fq_git -C "$W" add -A -- . "${EXC[@]}" > /dev/null 2>&1; then
+    fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
+    fq_log "$id: git add failed; not committed"; return 1
+  fi
+  local drc
+  fq_git -C "$W" diff --cached --quiet; drc=$?
+  if [ $drc -eq 0 ]; then fq_log "$id: nothing to commit (no changes, or only files that are left out)"; return 3; fi
+  [ $drc -eq 1 ] || { fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true; fq_log "$id: git diff failed; not committed"; return 1; }
+  # No symlinks or gitlinks, and no .gitmodules or .gitattributes, among the staged entries (git diff --cached --raw -z:
+  # ":<old mode> <new mode> <old sha> <new sha> <status>", then the path, or two paths for a rename or copy).
   local bad=0 entry _mode _status _p _p2
   while IFS= read -r -d '' entry; do
     _mode=$(printf '%s' "$entry" | cut -d' ' -f2)
     _status=$(printf '%s' "$entry" | cut -d' ' -f5 | cut -c1)
-    [ "$_mode" = 120000 ] || [ "$_mode" = 160000 ] && bad=1
+    if [ "$_mode" = 120000 ] || [ "$_mode" = 160000 ]; then bad=1; fi
     if [ "$_status" = R ] || [ "$_status" = C ]; then
-      IFS= read -r -d '' _p || break
+      IFS= read -r -d '' _p || { bad=1; break; }
       case $_p in .gitmodules|.gitattributes|*/.gitmodules|*/.gitattributes) bad=1 ;; esac
-      IFS= read -r -d '' _p2 || break
+      IFS= read -r -d '' _p2 || { bad=1; break; }
       case $_p2 in .gitmodules|.gitattributes|*/.gitmodules|*/.gitattributes) bad=1 ;; esac
     else
-      IFS= read -r -d '' _p || break
+      IFS= read -r -d '' _p || { bad=1; break; }
       case $_p in .gitmodules|.gitattributes|*/.gitmodules|*/.gitattributes) bad=1 ;; esac
     fi
   done < <(fq_git -C "$W" diff --cached --raw -z)
@@ -582,29 +619,37 @@ fq_commit_draft() {  # $1 id, $2 message
     fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
     fq_log "$id: the safety gate refuses a file it changed; not committed"; return 2
   fi
-  [ "$DRY" = 1 ] && [ -n "${FQ_COMMIT_HOOK:-}" ] && eval "$FQ_COMMIT_HOOK"   # test seam, dry mode only
-  if ! fq_git -C "$W" diff --quiet -- . "${EXC[@]}"; then
+  # Test seam: runs after the gate and before the final check. Honoured in dry/test mode only, never otherwise.
+  if [ "${DRY:-0}" = 1 ] && [ -n "${FQ_COMMIT_HOOK:-}" ]; then eval "$FQ_COMMIT_HOOK"; fi
+  # The commit is what the gate judged: the files on disk equal the staged ones.
+  local others
+  if ! fq_git -C "$W" diff --quiet -- . "${EXC[@]}" || ! others=$(fq_git -C "$W" ls-files --others --exclude-standard -z -- . "${EXC[@]}" 2>/dev/null) || [ -n "$others" ]; then
     fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
     fq_log "$id: staged file set changed after the gate judged it; not committed"; return 1
   fi
-  if [ -n "$(fq_git -C "$W" ls-files --others --exclude-standard -z -- . "${EXC[@]}" 2>/dev/null)" ]; then
+  if ! fq_git -C "$W" commit -q --no-verify -m "$msg" > /dev/null 2>&1; then
     fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
-    fq_log "$id: staged file set changed after the gate judged it; not committed"; return 1
+    fq_log "$id: git commit failed; not committed"; return 1
   fi
-  fq_git -C "$W" commit -q --no-verify -m "$msg" > /dev/null 2>&1 || return 1
   return 0
 }
-# Save a cut-off non-draft job's partial work on drafts-cut/<id>-<stamp> before it reruns (CG-7). 0 = saved.
+# Save a cut-off non-draft job's partial work on drafts-cut/<id>-<stamp> before it reruns (CG-7). 0 = saved, or nothing
+# to save; 1 = not saved. The worktree and its .git are checked before any git runs in it. The stamp has seconds; a
+# branch name that exists gets a -2, -3 ... suffix and is never overwritten.
 fq_save_cutoff() {  # $1 id, $2 stamp (date +%Y%m%d-%H%M%S in real runs)
-  local id=$1 stamp=${2:-$(date +%Y%m%d-%H%M%S)} sha sha_full W
+  local id=$1 stamp=${2:-$(date +%Y%m%d-%H%M%S)} sha sha_full W _st _rc _crc
   W=$(fq_wt_path "$id")
   [ -d "$W" ] || { fq_log "cut-off: $id's worktree is missing; not saved"; return 1; }
   fq_wt_git_ok "$W" || { fq_log "cut-off: $id's worktree's .git does not point into the repository; not saved"; return 1; }
-  local _st _rc
   _st=$(fq_git -C "$W" status --porcelain --untracked-files=all -z 2>/dev/null); _rc=$?
   [ "$_rc" -eq 0 ] || { fq_log "cut-off: $id's git status failed; not saved"; return 1; }
-  [ -n "$_st" ] || { fq_log "cut-off: $id left no changes to save"; return 0; }
-  fq_commit_draft "$id" "Cut-off $id: partial work saved before rerun" || return 1
+  [ -n "$_st" ] || { fq_log "cut-off: $id left no changes; nothing to save"; return 0; }
+  fq_commit_draft "$id" "Cut-off $id: partial work saved before rerun"; _crc=$?
+  if [ $_crc -eq 3 ]; then
+    fq_log "cut-off: $id left only coverage outputs or the progress file, which are never saved; nothing to save"
+    return 0
+  fi
+  [ $_crc -eq 0 ] || { fq_log "cut-off: $id's work was not committed; not saved"; return 1; }
   sha_full=$(fq_git -C "$W" rev-parse HEAD 2>/dev/null) || return 1
   [ -n "$sha_full" ] || return 1
   sha=$(fq_git -C "$W" rev-parse --short HEAD 2>/dev/null) || return 1
@@ -618,7 +663,10 @@ fq_save_cutoff() {  # $1 id, $2 stamp (date +%Y%m%d-%H%M%S in real runs)
   fi
   # Put the work back as uncommitted changes, so the grading and replay that follow still see what the run changed;
   # the saved commit stays on its branch.
-  fq_git -C "$W" reset -q HEAD~1 > /dev/null 2>&1 || return 1
+  if ! fq_git -C "$W" reset -q HEAD~1 > /dev/null 2>&1; then
+    fq_log "cut-off: $id's work is saved on $cutbranch (commit $sha) but could not be put back as changes; not saved"
+    return 1
+  fi
   fq_log "cut-off: $id's partial work saved on $cutbranch (commit $sha)"
   return 0
 }
@@ -638,6 +686,7 @@ fq_continue() {  # $1 id, $2 brief, $3 turns, $4 pkg, $5 report, $6 repo key (de
   root=$id
   if [[ $id =~ $re ]]; then root=${BASH_REMATCH[1]}; n=$((10#${BASH_REMATCH[2]})); fi
   if [ $n -ge $CONT_MAX ]; then
+    # (the job is already in done/ when this runs)
     fq_log "continuation: $id ran out of turns again; chain limit ($CONT_MAX links) reached, done: not continued; Claude grades it as it is"
     return 0
   fi
@@ -655,11 +704,17 @@ fq_continue() {  # $1 id, $2 brief, $3 turns, $4 pkg, $5 report, $6 repo key (de
   fq_wt_git_ok "$W" || { fq_log "continuation: $id: its worktree's .git does not point into the repository; not continued, nothing committed"; return 0; }
   G=(fq_git -C "$W")
   [ -n "$("${G[@]}" status --porcelain --untracked-files=all -z 2>/dev/null)" ] || { fq_log "continuation: $id left no changes; not continued"; return 0; }
-  # The gate judges the changes before the commit (fq_commit_draft), and the commit is refused if the staged set
-  # is not the set the gate judged. The next link starts from this commit, so the gate would never see the work
+  # The gate judges the changes before the commit (fq_commit_draft), and the commit is refused unless the files on
+  # disk still equal the staged ones. The next link starts from this commit, so the gate would never see the work
   # again after it: a refusal ends the chain (the reason is not logged: it may quote a refused literal).
   fq_commit_draft "$id" "Draft $id (ran out of turns; a continuation follows; never merged as is)" || {
-    crc=$?; [ $crc -eq 2 ] || fq_log "continuation: $id: could not commit its work; not continued"; return 0; }
+    crc=$?
+    case $crc in
+      2) ;;
+      3) fq_log "continuation: $id left no changes to commit (only files that are left out); not continued" ;;
+      *) fq_log "continuation: $id: could not commit its work; not continued" ;;
+    esac
+    return 0; }
   sha=$("${G[@]}" rev-parse --short HEAD 2>/dev/null)
   [ -n "$sha" ] || { fq_log "continuation: $id: no commit; not continued"; return 0; }
   if ! fq_git -C "$REPO" branch -f "drafts/draft-$id" "$sha" > /dev/null 2>&1; then
@@ -875,8 +930,8 @@ cmd_run() {
     # not only after the queue has drained. The sweep runs in the background (topup_start), so it does not hold
     # the model idle.
     if [ "$(pending_names | wc -l)" -lt "$TOPUP_LOW" ]; then topup_start; fi
-    # Check STOP, the gate and the no-start rule again right before a start (a top-up can run past a window end
-    # or past the no-start time).
+    # Check STOP, the gate, the game signal and the no-start rule again right before a start (a top-up can run past a
+    # window end or past the no-start time, and a game can start meanwhile).
     if [ -f "$STOPFILE" ]; then fq_log "STOP file seen after the top-up: no new job"; rm -f "$STOPFILE"; break; fi
     if [ -f "$QROOT/PAUSED" ]; then fq_log "PAUSED file seen: no new job"; break; fi
     if ! gate_check; then log_once "$GATE_WHY"; fq_sleep "$POLL"; continue; fi

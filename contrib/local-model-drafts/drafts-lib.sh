@@ -29,12 +29,14 @@ fq_wt_git_ok() {  # $1 = worktree path
   [ -n "$want" ] && [ "$gd" = "gitdir: $want/worktrees/${1##*/}" ]
 }
 
+# Remove a job's worktree and its worker branch. Returns 0 only when both are gone; a folder or branch that could not
+# be removed is logged and gives a non-zero return. A failed remove is retried once; a dead checkout folder is deleted
+# only as a direct child of the worktrees folder (no .. anywhere in the path), followed by git worktree prune.
 fq_cleanup_wt() {  # $1 = job id
   [ "$DRY" = 1 ] && return 0
   local W; W=$(fq_wt_path "$1")
   local rc=0 rest
   if ! fq_git -C "$REPO" worktree remove --force "$W" >> "$LOGFILE" 2>&1; then
-    # Retry a failed remove once; a dead checkout folder is deleted only as a direct child of the worktrees folder.
     if ! fq_git -C "$REPO" worktree remove --force "$W" >> "$LOGFILE" 2>&1; then
       case $W in
         *..*) fq_log "dead checkout folder $W has a .. part; left alone"; rc=1 ;;
@@ -42,25 +44,28 @@ fq_cleanup_wt() {  # $1 = job id
           rest=${W#"$REPO"/.claude/worktrees/cc-fq-}
           case $rest in
             */*) fq_log "dead checkout folder $W is not a direct child of the worktrees folder; left alone"; rc=1 ;;
-            *) if [ -d "$W" ]; then
-                 if rm -rf "$W"; then
-                   fq_git -C "$REPO" worktree prune >> "$LOGFILE" 2>&1 || rc=1
+            *) if [ -d "$W" ] || [ -L "$W" ]; then
+                 if rm -rf "$W" && [ ! -e "$W" ] && [ ! -L "$W" ]; then
+                   fq_git -C "$REPO" worktree prune >> "$LOGFILE" 2>&1 || { fq_log "worktree prune failed after removing $W"; rc=1; }
                    fq_log "cleaned dead checkout folder $W"
                  else
                    fq_log "dead checkout folder $W could not be removed"; rc=1
                  fi
                else
-                 fq_log "dead checkout folder $W is gone; pruned worktree list"
-                 fq_git -C "$REPO" worktree prune >> "$LOGFILE" 2>&1 || rc=1
+                 # nothing on disk (the usual case before a job's first run): only drop a stale entry in git's list
+                 fq_git -C "$REPO" worktree prune >> "$LOGFILE" 2>&1 || { fq_log "worktree prune failed for $W"; rc=1; }
                fi ;;
           esac ;;
         *) fq_log "dead checkout folder $W is outside the worktree prefix; left alone"; rc=1 ;;
       esac
     fi
   fi
-  if ! fq_git -C "$REPO" branch -D "worker/cc-fq-$1" >> "$LOGFILE" 2>&1; then
-    fq_log "could not remove branch worker/cc-fq-$1"
-    rc=1
+  # A branch that does not exist is already gone; one that exists and cannot be deleted is a failure.
+  if fq_git -C "$REPO" show-ref --verify --quiet "refs/heads/worker/cc-fq-$1" > /dev/null 2>&1; then
+    if ! fq_git -C "$REPO" branch -D "worker/cc-fq-$1" >> "$LOGFILE" 2>&1; then
+      fq_log "could not remove branch worker/cc-fq-$1"
+      rc=1
+    fi
   fi
   return $rc
 }
@@ -160,28 +165,50 @@ fq_got() {
   esac
 }
 
-# Read-only review collection (CG-9): 0 = collect, 1 = hold. Prints the reason when holding.
+# Read-only review collection (CG-9): 0 = collect, 1 = hold. Prints the reason when holding. Only the run's final
+# lines count (CR is dropped everywhere first, as fq_hunt_verdict does):
+#  - no changes in the worktree;
+#  - the exit code is 0 or 3;
+#  - the LAST "Outcome:" line is ok or no_changes, both in the whole log and in the part the runner wrote (before the
+#    log's first line that is exactly ---), so the model's own text cannot turn an error line into ok;
+#  - "API error" on a line the runner wrote (before the first ---) holds; the same words in the model's text do not;
+#  - the LAST verdict line (Verdict:, FOUND: or NOTHING:) of the final message (after the first ---, the whole file
+#    when there is none) has non-empty text after the colon.
 # args: id rc log report
 fq_review_ok() {
   local id=$1 rc=$2 log=$3 report=$4
   if fq_has_changes "$id" "$log"; then echo "changes in the worktree"; return 1; fi
   case $rc in 0|3) ;; *) echo "exit code $rc"; return 1 ;; esac
-  local last; last=$(grep -a '^Outcome:' "$log" | tail -n 1)
-  case $last in 'Outcome: ok'|'Outcome: ok '*|'Outcome: no_changes'|'Outcome: no_changes '*) ;; *) echo "no Outcome ok or no_changes line"; return 1 ;; esac
-  # An API error counts only on a runner-written line (before the first ---, the final message follows it).
+  local o
+  for o in "$(tr -d '\r' < "$log" 2>/dev/null | grep -a '^Outcome:' | tail -n 1)" \
+           "$(tr -d '\r' < "$log" 2>/dev/null | awk '$0 == "---" { exit } { print }' | grep -a '^Outcome:' | tail -n 1)"; do
+    case $o in
+      'Outcome: ok'|'Outcome: ok '*|'Outcome: no_changes'|'Outcome: no_changes '*) ;;
+      *) echo "no Outcome ok or no_changes line"; return 1 ;;
+    esac
+  done
   local f
   for f in "$log" "$report"; do
-    if awk '$0 == "---" { exit } { print }' "$f" 2>/dev/null | grep -a -q -i 'API error'; then echo "an API error line"; return 1; fi
+    if tr -d '\r' < "$f" 2>/dev/null | awk '$0 == "---" { exit } { print }' | grep -a -q -i 'API error'; then
+      echo "an API error line"; return 1
+    fi
   done
-  # The verdict must be in the final message: after the first line that is exactly ---, or the whole file when none.
-  local final
-  if grep -a -q '^---$' "$report" 2>/dev/null; then
-    final=$(sed -n '/^---$/,$p' "$report" | tail -n +2)
-  else
-    final=$(cat "$report" 2>/dev/null)
-  fi
-  printf '%s\n' "$final" | sed -E 's/^[[:space:]>#*`-]+//' | grep -a -q -E '^(Verdict(\*\*)?:(\*\*)?[[:space:]]*[^[:space:]]+|(FOUND|NOTHING)(\*\*)?:[[:space:]]*[^[:space:]]+)' ||
-    { echo "no verdict line in the report"; return 1; }
+  local verdict
+  verdict=$(tr -d '\r' < "$report" 2>/dev/null | awk '
+    { a[NR] = $0 }
+    !s && $0 == "---" { s = NR }
+    END {
+      have = 0; text = ""
+      for (i = s + 1; i <= NR; i++) {
+        t = a[i]
+        sub(/^[ \t>#*`-]+/, "", t)
+        if (match(t, /^(Verdict|FOUND|NOTHING)(\*\*)?:(\*\*)?/)) { text = substr(t, RLENGTH + 1); have = 1 }
+      }
+      if (!have) { print "none"; exit }
+      gsub(/^[ \t*`]+|[ \t*`]+$/, "", text)
+      print (text == "" ? "empty" : "ok")
+    }')
+  [ "$verdict" = ok ] || { echo "no verdict line in the report"; return 1; }
   return 0
 }
 # Static safety-gate check of the worktree's files before any of its code runs. 0 = fine.
@@ -207,27 +234,28 @@ fq_grade_cmd() {
 fq_grade_fixtest() {
   local id=$1 pkg=$2 re=$3 W=$4 RD=$5 reasons=() verdict=ACCEPT
   local MD=$W PP="./$pkg/"
-  local changed="" _entry _xy _p
+  local changed="" _entry _xy _p _o
   local -a _changed=()
   if fq_wt_git_ok "$W"; then
+    # git status --porcelain -z: "XY path" entries; a rename or copy is "XY new" then "old" (both are changed paths).
     while IFS= read -r -d '' _entry; do
       _xy=${_entry:0:2}; _p=${_entry:3}
-      case $_xy in *R*|*C*) IFS= read -r -d '' _p || break ;; esac
       _changed+=("$_p")
+      case $_xy in *R*|*C*) IFS= read -r -d '' _o || break; _changed+=("$_o") ;; esac
     done < <(fq_git -C "$W" status --porcelain -z --untracked-files=all)
     if [ ${#_changed[@]} -gt 0 ]; then changed=$(printf '%s\n' "${_changed[@]}"); else changed=""; fi
     fq_git -C "$W" diff --no-ext-diff --no-textconv > "$RD/$id.patch" 2>&1
-    fq_git -C "$W" status --porcelain -z --untracked-files=all > "$RD/$id.status" 2>&1
+    fq_git -C "$W" status --porcelain --untracked-files=all > "$RD/$id.status" 2>&1
     [ -z "$changed" ] && reasons+=("no changes")
   else
     reasons+=("its .git does not point into the repository")
   fi
-  for _p in "${_changed[@]}"; do case $_p in *_test.go) reasons+=("a test file changed (a fix must not touch tests)"); break ;; esac; done
+  for _p in ${_changed[@]+"${_changed[@]}"}; do case $_p in *_test.go) reasons+=("a test file changed (a fix must not touch tests)"); break ;; esac; done
   if [ ${#reasons[@]} -eq 0 ]; then
     "$PY" -I "$T/drafts_gate.py" check "$W" > "$RD/$id.gate2" 2>&1 || reasons+=("safety gate refused")
   fi
   if [ ${#reasons[@]} -eq 0 ]; then
-    local fmt="" _go=(); for _p in "${_changed[@]}"; do case $_p in *.go) _go+=("$W/$_p") ;; esac; done
+    local fmt="" _go=(); for _p in ${_changed[@]+"${_changed[@]}"}; do case $_p in *.go) [ -f "$W/$_p" ] && _go+=("$W/$_p") ;; esac; done
     if [ ${#_go[@]} -gt 0 ]; then fmt=$(gofmt -l "${_go[@]}" 2>&1); fi
     [ -n "$fmt" ] && reasons+=("gofmt")
   fi
@@ -296,16 +324,16 @@ fq_js_check() {
     return 0
   fi
   local -a files=()
-  local f _entry _xy _p
+  local f _entry _xy _p _o
   while IFS= read -r -d '' _entry; do
     _xy=${_entry:0:2}; _p=${_entry:3}
-    case $_xy in *R*|*C*) IFS= read -r -d '' _p || break ;; esac
+    case $_xy in *R*|*C*) IFS= read -r -d '' _o || break ;; esac   # "XY new" then "old": the new path is the file
     case $_p in *.js|*.cjs|*.mjs) files+=("$_p") ;; esac
   done < <(fq_git -C "$W" status --porcelain -z --untracked-files=all)
   local -a lines=()
   local bad=0 errf
   errf=$(mktemp)
-  for f in "${files[@]}"; do
+  for f in ${files[@]+"${files[@]}"}; do
     if fq_js_parse "$W/$f" 0 2> "$errf"; then lines+=("ok $f"); continue; fi
     if fq_js_parse "$W/$f" 1 2> "$errf"; then lines+=("ok $f"); continue; fi
     bad=$((bad + 1))
@@ -333,17 +361,18 @@ fq_hunt_checks() {
   fi
   local TAGS=()
   [ "$re" != - ] && TAGS=(-tags "$re")
-  local -a _testfiles=() _entry _xy _p
+  local -a _testfiles=()
+  local _entry _xy _p _o
   while IFS= read -r -d '' _entry; do
     _xy=${_entry:0:2}; _p=${_entry:3}
-    case $_xy in *R*|*C*) IFS= read -r -d '' _p || break ;; esac
+    case $_xy in *R*|*C*) IFS= read -r -d '' _o || break ;; esac
     case $_xy in '??'|'A'*) case $_p in *_test.go) _testfiles+=("$_p") ;; esac ;; esac
   done < <(fq_git -C "$W" status --porcelain -z --untracked-files=all)
   {
     echo "== verdict"; echo "$got"
     echo "== status"; fq_git -C "$W" status --short
     local f
-    for f in "${_testfiles[@]}"; do
+    for f in ${_testfiles[@]+"${_testfiles[@]}"}; do
       # Keep the found test: the worktree is removed after the job.
       cp "$W/$f" "$RD/$(basename "$f")" 2>/dev/null && echo "== kept $RD/$(basename "$f")"
       echo "== on its own base ($base): $f"; gatedgo -C "$W" test "${TAGS[@]}" "./$pkg/" -run TestHunt -count=1 -v 2>&1 | tail -25
