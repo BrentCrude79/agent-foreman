@@ -12,6 +12,8 @@
 # Exit: 0 fine; 2 wrong use; 3 failed or a warning; 6 not started; 7 sync failed; 8 retry later; else the job's own.
 set -u
 set -o pipefail
+# git here reads no repository, index, object store or namespace named by the environment.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_NAMESPACE GIT_ALTERNATE_OBJECT_DIRECTORIES
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOLS=$(cd "$HERE/.." && pwd)
 say() { echo "remote-job: $*"; }
@@ -171,7 +173,11 @@ rps() {
 }
 # rcp SECONDS FROM TO: one scp (uploads only; downloads go through bcp).
 rcp() { timeout "$1" scp "${SSHO[@]}" "$2" "$3" < /dev/null > /dev/null 2>> "$TMP/scp.err"; }
-# bcp CAP SECONDS FROM TO: one scp download, stopped as soon as the local file grows past CAP bytes.
+# The download size is looked at every 0.2 seconds where sleep takes a fraction, else every second.
+TICK=1
+sleep 0.2 2> /dev/null && TICK=0.2
+# bcp CAP SECONDS FROM TO: one scp download, stopped once the local file is seen past CAP bytes (the size is
+# looked at while it copies, so a little more can land before the copy is stopped). 3 = over CAP; 1 = failed.
 bcp() {
   local cap=$1 secs=$2 src=$3 dst=$4 pid
   rm -f -- "$dst"
@@ -181,10 +187,11 @@ bcp() {
     if [ -f "$dst" ] && [ "$(fsize "$dst")" -gt "$cap" ]; then
       kill "$pid" 2> /dev/null; wait "$pid" 2> /dev/null; rm -f -- "$dst"; return 3
     fi
-    sleep 1
+    sleep "$TICK"
   done
-  wait "$pid" || { rm -f -- "$dst"; return 1; }
-  [ -f "$dst" ] && [ "$(fsize "$dst")" -le "$cap" ] || { rm -f -- "$dst"; return 3; }
+  wait "$pid" || { [ -f "$dst" ] && [ "$(fsize "$dst")" -gt "$cap" ] && { rm -f -- "$dst"; return 3; }; rm -f -- "$dst"; return 1; }
+  [ -f "$dst" ] || return 1
+  [ "$(fsize "$dst")" -le "$cap" ] || { rm -f -- "$dst"; return 3; }
 }
 # answer TEXT ERE: the answer line that matches ERE as a whole line. Only the last one counts; two different
 # matching lines are a failure.
@@ -216,18 +223,25 @@ not_started() {  # CODE REASON: the job did not start; the remote lock is freed
   else echo "NOT STARTED - remote job: $* (the remote lock could not be freed; the next job waits for it, at most 2 hours)"; fi
   exit "$code"
 }
-# Local INT, TERM or HUP: one stop is tried, nothing is collected, and the log says what is left where.
+# Local INT, TERM or HUP: one stop is tried, nothing is collected, and the log says what is left where. ASKED is
+# the call whose answer is not read yet: after a prep the lock may be this run's (the release checks the token);
+# after a start the job may run (one stop, then the release).
+ASKED=""
+LOCKDESC="$HOST:$RROOT/jobs/active.lock"
 on_signal() {
   local o line="" left=""
   trap - INT TERM HUP
-  if [ "$STARTED" = 1 ] && [ "$ENDED" = 0 ]; then
+  if { [ "$STARTED" = 1 ] && [ "$ENDED" = 0 ]; } || [ "$ASKED" = start ]; then
     o=$(rps 180 stop) && line=$(answer "$o" 'RJ-STOP (OK [0-9]{1,6}|FAIL .{1,200})')
     case $line in
-      "RJ-STOP OK "*) release_lock; left="the job folder on the remote ($RJDESC), stopped" ;;
-      *) left="the job on the remote, which may still run ($RJDESC)" ;;
+      "RJ-STOP OK "*) left="the job folder on the remote ($RJDESC), stopped" ;;
+      *) left="a job may still be running on the remote, in $RJDESC (the stop was not confirmed)" ;;
     esac
-  elif [ "$LOCKED" = 1 ]; then
-    release_lock || left="the remote lock"
+    LOCKED=1
+    release_lock || left="$left; the remote lock may be left, in $LOCKDESC (the next job waits for it, at most 2 hours)"
+  elif [ "$ASKED" = prep ] || [ "$LOCKED" = 1 ]; then
+    LOCKED=1
+    release_lock || left="the remote lock may be left, in $LOCKDESC (the next job waits for it, at most 2 hours)"
   fi
   [ "$MADE" = 1 ] && left="${left:+$left; }the local worktree $W (branch worker/$WT)"
   [ -n "$lpatch" ] && left="${left:+$left; }the patch $lpatch"
@@ -237,14 +251,15 @@ on_signal() {
 trap on_signal INT TERM HUP
 
 # ---------- 1. the remote lock, and a clean slate for this job name ----------
+ASKED=prep
 out=$(rps 300 prep); src=$?
 infos "$out"
 line=""
 [ $src = 0 ] && line=$(answer "$out" 'RJ-PREP (OK|BUSY .{1,255}|FAIL .{1,255})')
 case $line in
-  "RJ-PREP OK") LOCKED=1 ;;
-  "RJ-PREP BUSY "*) not_started 6 "another remote job is running ($(plain "${line#RJ-PREP BUSY }")); one job at a time" ;;
-  "RJ-PREP FAIL "*) not_started 6 "$(plain "${line#RJ-PREP FAIL }")" ;;
+  "RJ-PREP OK") LOCKED=1; ASKED="" ;;
+  "RJ-PREP BUSY "*) ASKED=""; not_started 6 "another remote job is running ($(plain "${line#RJ-PREP BUSY }")); one job at a time" ;;
+  "RJ-PREP FAIL "*) ASKED=""; not_started 6 "$(plain "${line#RJ-PREP FAIL }")" ;;
   # The answer is lost: the lock may be this run's (the release checks the token). A kit that differs ran nothing.
   *) answer "$out" 'RJ-KIT (missing|differs)' > /dev/null || LOCKED=1; not_started 6 "$(kit_note "$out")" ;;
 esac
@@ -269,7 +284,8 @@ sync_base() {
       while read -r n; do [[ $n =~ $re_sha ]] && set -- "$@" "^$n"; done < "$TMP/done.list"
     fi
     rm -f -- "$TMP/sync.bundle"
-    if ! lgit -C "$REPO" bundle create "$TMP/sync.bundle" "$@" > "$TMP/bundle.out" 2>&1; then
+    if ! timeout 1800 git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$REPO" bundle create "$TMP/sync.bundle" "$@" \
+         > "$TMP/bundle.out" 2>&1; then
       say "the $kind bundle could not be made: $(plain "$(tail -1 "$TMP/bundle.out")")"
       [ $kind = incremental ] && continue
       return 1
@@ -308,13 +324,14 @@ poll() {  # one poll: DONE <code> | RUNNING | STARTING | DEAD | NONE; fails when
   o=$(rps 90 poll) || return 1
   answer "$o" 'RJ-STATE (DONE (-?[0-9]{1,30}|BAD)|RUNNING|STARTING|DEAD|NONE)' | cut -c10-
 }
+ASKED=start
 out=$(rps 180 start); src=$?
 line=""
 [ $src = 0 ] && line=$(answer "$out" 'RJ-START (OK [0-9]{1,10}|BUSY .{1,255}|FAIL .{1,255})')
 case $line in
-  "RJ-START OK "*) STARTED=1; say "started (launcher process ${line#RJ-START OK })" ;;
-  "RJ-START BUSY "*) not_started 6 "another remote job is running; one job at a time" ;;
-  "RJ-START FAIL "*) not_started 6 "$(plain "${line#RJ-START FAIL }")" ;;
+  "RJ-START OK "*) STARTED=1; ASKED=""; say "started (launcher process ${line#RJ-START OK })" ;;
+  "RJ-START BUSY "*) ASKED=""; not_started 6 "another remote job is running; one job at a time" ;;
+  "RJ-START FAIL "*) ASKED=""; not_started 6 "$(plain "${line#RJ-START FAIL }")" ;;
   *)
     # The answer may be lost while the job did start: look for it for at least 120 seconds before calling it not
     # started. The start is never sent again.
@@ -327,7 +344,7 @@ case $line in
       [ $(( $(date +%s) - t1 )) -ge 120 ] && break
     done
     [ -n "$found" ] || not_started 6 "the start call got no answer and no job is there ($(kit_note "$out"))"
-    STARTED=1
+    STARTED=1; ASKED=""
     say "the job is there ($found)"
     ;;
 esac
@@ -413,16 +430,19 @@ filedecl() {
   l=$(answer "$COUT" "RJ-FILE $q [0-9]{1,12} [0-9a-f]{64}") || return 1
   echo "${l#"RJ-FILE $1 "}"
 }
-# get NAME CAP LOCAL: one offered file of the transfer folder, bounded, its size and SHA-256 checked; one retry.
-# 0 got it; 1 not offered; 2 over the cap; 3 the copy or its check failed.
+# get NAME CAP LOCAL: one offered file of the transfer folder, bounded, its size and SHA-256 checked; one retry,
+# but none after a transfer that went over the cap. 0 got it; 1 not offered; 2 over the cap; 3 the copy or its
+# check failed.
 get() {
-  local nm=$1 cap=$2 dst=$3 d size sha i
+  local nm=$1 cap=$2 dst=$3 d size sha i r
   d=$(filedecl "$nm") || return 1
   size=$((10#${d%% *})); sha=${d#* }
   [ "$size" -le "$cap" ] || return 2
   for i in 1 2; do
-    if bcp "$cap" 900 "$HOST:$RJ/$OUTD/$nm" "$dst" && [ "$(fsum "$dst")" = "$size $sha" ]; then return 0; fi
+    bcp "$cap" 900 "$HOST:$RJ/$OUTD/$nm" "$dst"; r=$?
+    if [ $r = 0 ] && [ "$(fsum "$dst")" = "$size $sha" ]; then return 0; fi
     rm -f -- "$dst"
+    [ $r = 3 ] && return 3
     [ $i = 1 ] && sleep "$RETRY_WAIT"
   done
   return 3
@@ -505,13 +525,18 @@ fi
 # The patch: no work made (NONE), work expected but not obtained (LOST), or a patch of N bytes.
 work=lost
 pl=""; [ $collected = 1 ] && pl=$(answer "$COUT" 'RJ-PATCH (NONE|LOST .{1,255}|[0-9]{1,12})')
+# No work, but a patch file offered all the same: nothing is taken from it, and it blocks the clean.
+none_offered() {
+  LC_ALL=C grep -a -q -e '^RJ-FILE job[.]patch ' <<< "$COUT" &&
+    note "collect said there was no work but offered a patch file; nothing was taken from it; it is only on the remote ($RJDESC)"
+}
 case $pl in
-  "RJ-PATCH NONE") work=none ;;
+  "RJ-PATCH NONE") work=none; none_offered ;;
   "RJ-PATCH LOST "*) note "the job's patch was expected but not obtained ($(plain "${pl#RJ-PATCH LOST }")); its work is only on the remote ($RJDESC)" ;;
   "RJ-PATCH "*)
     rsize=$((10#${pl#RJ-PATCH }))
     d=$(filedecl job.patch) || d=""
-    if [ "$rsize" = 0 ]; then work=none
+    if [ "$rsize" = 0 ]; then work=none; none_offered
     elif [ "$rsize" -gt $CAP_PATCH ]; then
       note "the patch is over 20 MB ($rsize bytes); not copied, not applied; it is only on the remote ($RJDESC)"
     elif [ -z "$d" ] || [ "$((10#${d%% *}))" != "$rsize" ]; then
@@ -526,6 +551,27 @@ case $pl in
     ;;
   *) [ $collected = 1 ] && note "collect gave no patch answer; the job's work is only on the remote ($RJDESC)" ;;
 esac
+
+# ---------- the exit code, decided before anything is applied here or cleaned on the remote ----------
+rawrc=$rc
+JOBRC=""
+if [ "$how" = done ]; then
+  # No log after a good collect: with a patch it is a warning (3; the patch is still checked and applied), with
+  # none it is retry later (8). A failed collect is a warning (3), not a retry: a remote that keeps failing it
+  # would otherwise be retried forever.
+  if [ ! -s "$TMP/console.txt" ] && [ $collected = 1 ]; then
+    if [ "$work" = got ]; then note "the job's log could not be copied back (its patch was still checked and taken)"
+    else how=nolog; fi
+  fi
+  case $rc in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) rc=$((10#$rc)) ;; *) rc=999 ;; esac
+  JOBRC=$rc
+  if [ "$rc" -gt 255 ]; then note "the job's exit code $(plain "$rawrc" | cut -c1-40) is out of range; taken as 1"; rc=1; fi
+  case $rc in
+    6|8) if [ "$work" != none ]; then note "the job ended with exit $rc (not started or yielded) but left work; taken as 3"; rc=3; fi ;;
+    2|7) say "the job's exit code $rc is taken as 1 (2 and 7 mean other things to the queue)"; rc=1 ;;
+  esac
+fi
+case $how in done) ;; *) rc=8 ;; esac
 
 # ---------- 7. patch-back: check first, then the usual local worktree at the base, apply, check again ----------
 # Only a worktree and branch this run made are ever removed, and only after checking they are this run's.
@@ -577,6 +623,8 @@ apply_patch() {
 applied=""
 if [ "$work" = lost ]; then
   :   # no worktree: the work is on the remote
+elif [ "$work" = none ] && { [ "$rc" = 6 ] || [ "$rc" = 8 ]; }; then
+  :   # no work, and not started or retry later: no worktree or branch, so the same job can be started again
 elif [ -n "$lpatch" ] && ! chk=$("$PY" -I "$HERE/patch_check.py" --base-tree "$TMP/base.tree" "$lpatch" 2>&1); then
   note "the patch was refused ($(plain "${chk#refused: }")); not applied"
 elif ! make_wt; then
@@ -586,20 +634,7 @@ elif [ -n "$lpatch" ]; then
 fi
 [ -n "$lpatch" ] && [ -z "$applied" ] && note "its work is kept in $lpatch"
 
-# ---------- 8. the exit code, then the remote is cleaned (or its lock freed), then the log ----------
-rawrc=$rc
-if [ "$how" = done ]; then
-  # No log after a good collect: retry later (8). A failed collect is a warning (3), not a retry: a remote that
-  # keeps failing it would otherwise be retried forever.
-  [ -s "$TMP/console.txt" ] || [ $collected = 0 ] || how=nolog
-  case $rc in [0-9]|[0-9][0-9]|[0-9][0-9][0-9]) rc=$((10#$rc)) ;; *) rc=999 ;; esac
-  if [ "$rc" -gt 255 ]; then note "the job's exit code $(plain "$rawrc" | cut -c1-40) is out of range; taken as 1"; rc=1; fi
-  case $rc in
-    6|8) if [ "$work" != none ]; then note "the job ended with exit $rc (not started or yielded) but left work; taken as 3"; rc=3; fi ;;
-    2|7) say "the job's exit code $rc is taken as 1 (2 and 7 mean other things to the queue)"; rc=1 ;;
-  esac
-fi
-case $how in done) ;; *) rc=8 ;; esac
+# ---------- 8. the remote is cleaned (or its lock freed), then the log ----------
 if [ -z "$notes" ] && { [ -n "$applied" ] || [ "$work" = none ]; }; then
   line=""
   out=$(rps 300 clean) && line=$(answer "$out" 'RJ-CLEAN (OK|BUSY|FAIL .{1,255})')
@@ -619,23 +654,38 @@ if [ "$MADE" = 1 ]; then
 fi
 [ -n "$lpatch" ] && PLINE="Patch: $lpatch"
 # Exactly one Worktree, Patch, Clean up and Raw output line, from local values, before the first "---"; the
-# remote's are dropped. Every line of the model's text after it is indented by one space, so none reads as a
-# header (the queue reads "Outcome:" lines anywhere; its verdict reader strips leading spaces).
+# remote's are dropped. Before it, only the lines run-model-task.ps1 writes there stay at column 0, and of its
+# Outcome lines only the last, and only when it fits the job's exit code as run-model-task.ps1 pairs them (ok 0,
+# yielded 8, error, max_turns and no_changes 3); otherwise it is quoted and this script adds its own. Every other
+# line before it is quoted with "| " (the queue's verdict reader strips leading spaces and markdown marks, not
+# that). Every line of the model's text after it is indented by one space, so none reads as a header (the queue
+# reads "Outcome:" lines anywhere) while a verdict line there still counts.
 headers() { echo "$WLINE"; echo "$PLINE"; echo "$CLINE"; echo "$RLINE"; }
 if [ "$how" = done ]; then
   if LC_ALL=C grep -a -q -x -e '---' "$TMP/console.txt"; then
-    WLINE=$WLINE PLINE=$PLINE CLINE=$CLINE RLINE=$RLINE awk '
-      !sep && $0 == "---" { print ENVIRON["WLINE"]; print ENVIRON["PLINE"]; print ENVIRON["CLINE"]; print ENVIRON["RLINE"]
-                            print "---"; sep = 1; next }
+    WLINE=$WLINE PLINE=$PLINE CLINE=$CLINE RLINE=$RLINE JOBRC=$JOBRC awk '
+      NR == FNR { if ($0 == "---") s1 = 1; if (!s1 && $0 ~ /^Outcome: /) last = FNR; next }
+      !sep && $0 == "---" {
+        if (own) print "Outcome: error (remote job: the job'"'"'s Outcome line does not fit its exit code " ENVIRON["JOBRC"] ")"
+        print ENVIRON["WLINE"]; print ENVIRON["PLINE"]; print ENVIRON["CLINE"]; print ENVIRON["RLINE"]
+        print "---"; sep = 1; next }
       !sep && /^(Worktree|Patch|Clean up|Raw output)( [(]on the remote[)])?: / { next }
-      !sep { print; next }
+      !sep && FNR == last {
+        rc = ENVIRON["JOBRC"]; w = ""
+        if ($0 ~ /^Outcome: (ok|no_changes|max_turns|error|yielded) [(]/) { w = $2 }
+        if ((w == "ok" && rc == "0") || (w == "yielded" && rc == "8") ||
+            ((w == "error" || w == "max_turns" || w == "no_changes") && rc == "3")) { print; next }
+        own = 1; print "| " $0; next }
+      !sep && /^(NOT STARTED - |LOCAL JOB BUSY: |Model: |Exit code: |Warning: |Retry: |Yielded: |Game: |Stopping the model )/ { print; next }
+      !sep && $0 == "Do this job yourself or later; do not retry in a loop." { print; next }
+      !sep { print "| " $0; next }
       { print " " $0 }
-    ' "$TMP/console.txt"
+    ' "$TMP/console.txt" "$TMP/console.txt"
   else
     headers; echo "---"; sed 's/^/ /' "$TMP/console.txt"
   fi
 else
-  if [ -s "$TMP/console.txt" ]; then echo "--- console so far (remote) ---"; sed 's/^/ /' "$TMP/console.txt"; echo "--- end of console ---"; fi
+  if [ -s "$TMP/console.txt" ]; then echo "--- console so far (remote) ---"; sed 's/^/| /' "$TMP/console.txt"; echo "--- end of console ---"; fi
   case $how in
     nolog) echo "Yielded: the job ended on the remote (exit $(plain "$rawrc" | cut -c1-40)) but its log could not be copied back. Retry the job later." ;;
     dead) echo "Yielded: the job's launcher on the remote is gone with no exit code (a restart, a power cut or a killed launcher); it was stopped and its work so far salvaged. Retry the job later." ;;
