@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import skipUnless
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import patch_check  # noqa: E402
@@ -434,7 +435,7 @@ class Cli(unittest.TestCase):
             self.assertEqual(run_cli(["--base-tree", bad, p])[0], 2)
 
 
-@unittest.skipUnless(shutil.which("git"), "git is not on PATH")
+@skipUnless(shutil.which("git"), "git is not on PATH")
 class GitApply(unittest.TestCase):
     """Real patches from git, checked against the real base tree, applied with git apply."""
 
