@@ -86,7 +86,7 @@ t '! grep -q "bad --rev" "$S/rg.out"' "ok: --rev HEAD was refused: $(tail -1 "$S
 # run-go.ps1 (the remote side) checks -Dir itself too, before it looks for the snapshot. Run here with a temp
 # USERPROFILE, so nothing outside the temp folder is touched.
 if command -v powershell.exe > /dev/null 2>&1; then
-  mkdir -p "$S/up"; UPW=$(cygpath -w "$S/up")
+  mkdir -p "$S/up/agent-foreman-build"; UPW=$(cygpath -w "$S/up")
   rgo() { USERPROFILE="$UPW" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$SRC/remote-gotest/run-go.ps1")" \
     -Label lbl -ArgsB64 W10= -Dir "$1" 2>&1 | tr -d '\r'; }
   for d in '..\x' 'a\..\..\x' '\abs' 'C:\x' "a'b" 'a b' '..'; do
