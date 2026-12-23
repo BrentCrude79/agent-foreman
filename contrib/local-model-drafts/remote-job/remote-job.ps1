@@ -831,6 +831,7 @@ switch -CaseSensitive ($Verb) {
   }
   'collect' {
     Assert-Layout @($jd)
+    if ($Salvage) { Assert-Repo }
     Assert-Lock
     $s = Get-JobState $jd 10
     if ($s.State -eq 'running' -or $s.State -eq 'starting' -or $s.State -eq 'bad') { Fail ('the job is still running or its state is unknown ' + $s.Why) }

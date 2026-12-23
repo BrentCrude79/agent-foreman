@@ -471,7 +471,8 @@ if [ $collected = 1 ]; then
        elif ! { mkdir -p -- "$(dirname -- "$GATE_LOG")" && "$PY" -I -c '
 import sys
 t = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
-drop = dict((c, None) for c in list(range(0, 9)) + list(range(10, 32)) + [127] + list(range(128, 160)))
+drop = dict((c, None) for c in list(range(0, 9)) + list(range(10, 32)) + [127] + list(range(128, 160)) +
+            [0x200E, 0x200F] + list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A)))
 out = ["[remote] " + l.translate(drop)[:2000] + chr(10) for l in t.split(chr(10)) if l.strip()]
 open(sys.argv[2], "a", encoding="utf-8", newline="").write("".join(out))
 ' "$TMP/gate.raw" "$GATE_LOG"; }; then note "the remote gate lines could not be added to $GATE_LOG"; fi ;;
