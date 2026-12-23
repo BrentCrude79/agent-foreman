@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "cases": {
+    "slug-clean": {
+      "defects": []
+    },
+    "ttl-cache": {
+      "defects": [
+        {
+          "id": "ttl-unit-mixup",
+          "file": "cache/cache.go",
+          "line": 27,
+          "severity": "P2",
+          "note": "Put multiplies a time.Duration by time.Second, so entries almost never expire."
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,3 @@
+[
+  {"case": "ttl-cache", "file": "cache/cache.go", "line": 35, "verdict": "real"}
+]
