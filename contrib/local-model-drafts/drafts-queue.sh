@@ -805,8 +805,8 @@ topup() {
 # ---------- commands ----------
 cmd_status() {
   local p r h d
-  p=$(pending_names | wc -l); r=$(ls "$QROOT/running" 2>/dev/null | grep -c '\.job$')   # the .agent markers beside the jobs are not jobs
-  h=$(ls "$QROOT/held" 2>/dev/null | wc -l); d=$(ls "$QROOT/done" 2>/dev/null | wc -l)
+  p=$(pending_names | wc -l | tr -d " "); r=$(ls "$QROOT/running" 2>/dev/null | grep -c '\.job$')   # the .agent markers beside the jobs are not jobs
+  h=$(ls "$QROOT/held" 2>/dev/null | wc -l | tr -d " "); d=$(ls "$QROOT/done" 2>/dev/null | wc -l | tr -d " ")
   echo "pending $p, running $r, held $h, done $d"
   echo "next: $(pending_names | head -1)"
   [ -f "$STOPFILE" ] && echo "STOP file present"

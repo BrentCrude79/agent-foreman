@@ -207,7 +207,7 @@ for round in $(seq 1 40); do
   p2=$!
   touch "$S/go"
   wait $p1; wait $p2
-  [ "$(wc -l < "$S/claim-winners")" = 1 ] || claim_ok=0
+  [ "$(wc -l < "$S/claim-winners")" -eq 1 ] || claim_ok=0
   [ -f "$QROOT/running/race1.job" ] || claim_ok=0
   [ "$(cat "$QROOT/running/race1.job.agent" 2>/dev/null)" = b ] || claim_ok=0
   [ ! -f "$QROOT/pending/race1.job" ] && [ -z "$(ls "$QROOT/claims" 2>/dev/null)" ] || claim_ok=0

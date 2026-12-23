@@ -54,7 +54,7 @@ run() {
   fq_grade_fixtest j1 p '^(TestA|TestB)$' "$W" "$RD" > "$T0/out" 2>&1; RC=$?
 }
 field() { "$REALPY" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$RD/j1.fixgrade.json" "$1"; }
-calls() { [ -f "$1" ] && wc -l < "$1" || echo 0; }
+calls() { [ -f "$1" ] && wc -l < "$1" | tr -d " " || echo 0; }
 
 # ---- stub mode ----
 PY=$T0/py

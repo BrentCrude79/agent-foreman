@@ -14,7 +14,7 @@ fq_log() { echo "$(date '+%m-%d %H:%M') $*" | tee -a "$LOGFILE"; }
 GATEENV=("GOFLAGS=-mod=readonly -buildvcs=false" GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=0 GOSUMDB=off GOWORK=off GOENV=off
   HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=)
 gatedgo() { env ${GATEENV[@]+"${GATEENV[@]}"} go "$@"; }
-gatelines() { if [ -f "$GATE_LOG" ]; then wc -l < "$GATE_LOG"; else echo 0; fi; }
+gatelines() { if [ -f "$GATE_LOG" ]; then wc -l < "$GATE_LOG" | tr -d " "; else echo 0; fi; }
 
 fq_wt_path() { echo "$REPO/.claude/worktrees/cc-fq-$1"; }
 

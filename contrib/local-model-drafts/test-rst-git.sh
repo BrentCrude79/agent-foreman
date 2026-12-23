@@ -205,7 +205,7 @@ rm -f "$S/ran.mark"
 for i in 1 2 3 4; do STUB_SLEEP=6 TEST_LOCK_BARRIER="$SW\\barrier" run "cc-fq-l$i" & done
 for _ in $(seq 1 600); do [ "$(ls "$S" | grep -c '^barrier\.ready\.')" -ge 4 ] && break; sleep 0.1; done
 touch "$S/barrier"; wait
-ran=$(grep -c ran "$S/ran.mark" 2>/dev/null); busy=$(grep -l "LOCAL JOB BUSY" "$S"/cc-fq-l?.out 2>/dev/null | wc -l)
+ran=$(grep -c ran "$S/ran.mark" 2>/dev/null); busy=$(grep -l "LOCAL JOB BUSY" "$S"/cc-fq-l?.out 2>/dev/null | wc -l | tr -d " ")
 t '[ "${ran:-0}" = 1 ] && [ "$busy" = 3 ]' "lock race: ${ran:-0} run(s) ran, $busy said busy (want 1 and 3)"
 cp "$S/ds.orig" "$S/scripts/drafts-server.ps1"
 # while a run holds the lock, others can read its PID (wait-window.ps1 does); once it ended the lock is free again
