@@ -589,7 +589,7 @@ fq_commit_draft() {  # $1 id, $2 message
   fq_wt_git_ok "$W" || { fq_log "$id: its worktree's .git does not point into the repository; not committed"; return 1; }
   local Wg; Wg=$(fq_git -C "$W" rev-parse --show-toplevel 2>/dev/null); [ -n "$Wg" ] && W=$Wg
   local -a EXC=(':(exclude)*.out' ':(exclude)*.cov' ':(exclude)*.cover' ':(exclude)*.coverprofile' ':(exclude)fq-progress.md')
-  if ! fq_git -C "$W" add -A -- . "${EXC[@]}" > /dev/null 2>&1; then
+  if ! fq_git -C "$W" add -A -- . ${EXC[@]+"${EXC[@]}"} > /dev/null 2>&1; then
     fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
     fq_log "$id: git add failed; not committed"; return 1
   fi
@@ -626,7 +626,7 @@ fq_commit_draft() {  # $1 id, $2 message
   if [ "${DRY:-0}" = 1 ] && [ -n "${FQ_COMMIT_HOOK:-}" ]; then eval "$FQ_COMMIT_HOOK"; fi
   # The commit is what the gate judged: the files on disk equal the staged ones.
   local others
-  if ! fq_git -C "$W" diff --quiet -- . "${EXC[@]}" || ! others=$(fq_git -C "$W" ls-files --others --exclude-standard -z -- . "${EXC[@]}" 2>/dev/null) || [ -n "$others" ]; then
+  if ! fq_git -C "$W" diff --quiet -- . ${EXC[@]+"${EXC[@]}"} || ! others=$(fq_git -C "$W" ls-files --others --exclude-standard -z -- . ${EXC[@]+"${EXC[@]}"} 2>/dev/null) || [ -n "$others" ]; then
     fq_git -C "$W" reset -q HEAD -- . > /dev/null 2>&1 || true
     fq_log "$id: staged file set changed after the gate judged it; not committed"; return 1
   fi

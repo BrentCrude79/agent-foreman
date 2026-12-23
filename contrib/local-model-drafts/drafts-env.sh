@@ -6,8 +6,8 @@ load_drafts_env() {
   [ -r "$envf" ] || return 0
   saved=$(export -p | grep '^declare -x DRAFTS_' || true)
   . "$envf"
-  # export -p prints "declare -x"; inside a function that would make the restored values local, so -g.
-  [ -n "$saved" ] && eval "$(sed 's/^declare -x /declare -gx /' <<<"$saved")"
+  # export -p prints "declare -x"; inside a function that would make the restored values local, so "export".
+  [ -n "$saved" ] && eval "$(sed 's/^declare -x /export /' <<<"$saved")"
   return 0
 }
 

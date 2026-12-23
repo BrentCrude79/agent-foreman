@@ -10,6 +10,12 @@ S=$(mktemp -d); trap 'rm -rf "$S"' EXIT
 pass=0; fail=0
 ok() { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
+# Set a path's time back by whole minutes, with GNU or BSD date: ago '40 minutes' PATH
+ago() {
+  local t
+  t=$(date -d "$1 ago" +%Y%m%d%H%M.%S 2>/dev/null || date -v"-${1%% *}M" +%Y%m%d%H%M.%S)
+  touch -t "$t" "$2"
+}
 export DRAFTS_ENV="$S/none.env"; : > "$DRAFTS_ENV"
 export DRAFTS_PYTHON=${DRAFTS_PYTHON:-python3}
 
@@ -212,7 +218,7 @@ rm -rf "$QROOT/pending" "$QROOT/running" "$QROOT/claims"; mkdir -p "$QROOT/pendi
 echo "x" > "$QROOT/pending/held1.job"; mkdir "$QROOT/claims/held1.job"
 if claim_job held1.job; then bad "claim_job took a job whose claim folder is held"
 else [ -f "$QROOT/pending/held1.job" ] && [ ! -f "$QROOT/running/held1.job.agent" ] && ok || bad "a refused claim moved the job or left a marker"; fi
-touch -d '40 minutes ago' "$QROOT/claims/held1.job"
+ago '40 minutes' "$QROOT/claims/held1.job"
 claim_job held1.job && [ -f "$QROOT/running/held1.job" ] && ok || bad "claim_job did not clear a stale claim folder"
 [ ! -d "$QROOT/claims/held1.job" ] && ok || bad "claim folder left behind after a claim"
 # a late loser (the job already left pending/) must not touch the winner's marker
@@ -232,12 +238,12 @@ AGENT=b
 freshq() { rm -rf "$QROOT/pending" "$QROOT/running" "$QROOT/claims" "$QROOT/held"; mkdir -p "$QROOT/pending" "$QROOT/running" "$QROOT/held" "$QROOT/claims"; : > "$LOGFILE"; }
 # G1: a claim folder 10 minutes old is not stale (the limit is 30 minutes; clocks of two machines may differ)
 freshq; AGENT=b
-echo "x" > "$QROOT/pending/s1.job"; mkdir "$QROOT/claims/s1.job"; touch -d '10 minutes ago' "$QROOT/claims/s1.job"
+echo "x" > "$QROOT/pending/s1.job"; mkdir "$QROOT/claims/s1.job"; ago '10 minutes' "$QROOT/claims/s1.job"
 if claim_job s1.job > /dev/null; then bad "G1: a claim folder 10 minutes old was cleared (the stale age is 30 minutes)"
 else [ -f "$QROOT/pending/s1.job" ] && [ -d "$QROOT/claims/s1.job" ] && ok || bad "G1: a fresh claim folder was removed or the job moved"; fi
 # G1: a stale folder that holds an owner file is renamed away and the claim goes on; no rename leftovers
 freshq; AGENT=b
-echo "x" > "$QROOT/pending/s2.job"; mkdir "$QROOT/claims/s2.job"; echo "c oldnonce" > "$QROOT/claims/s2.job/owner"; touch -d '40 minutes ago' "$QROOT/claims/s2.job"
+echo "x" > "$QROOT/pending/s2.job"; mkdir "$QROOT/claims/s2.job"; echo "c oldnonce" > "$QROOT/claims/s2.job/owner"; ago '40 minutes' "$QROOT/claims/s2.job"
 claim_job s2.job > /dev/null && [ -f "$QROOT/running/s2.job" ] && [ "$(cat "$QROOT/running/s2.job.agent")" = b ] && [ -z "$(ls "$QROOT/claims")" ] && ok || bad "G1: a stale claim folder with an owner file was not cleared by the rename, or left something behind: $(ls "$QROOT/claims")"
 # G1: the owner file holds the agent and a nonce; claim_drop gives back only its own claim
 freshq; AGENT=b
@@ -258,7 +264,7 @@ find() {
     rm -rf "$QROOT/claims/$HOOK_JOB"
     case $HOOK_NEW in
       fresh) mkdir "$QROOT/claims/$HOOK_JOB" ;;
-      staleowner) mkdir "$QROOT/claims/$HOOK_JOB"; echo "d nonceB" > "$QROOT/claims/$HOOK_JOB/owner"; touch -d '40 minutes ago' "$QROOT/claims/$HOOK_JOB" ;;
+      staleowner) mkdir "$QROOT/claims/$HOOK_JOB"; echo "d nonceB" > "$QROOT/claims/$HOOK_JOB/owner"; ago '40 minutes' "$QROOT/claims/$HOOK_JOB" ;;
     esac
     [ -z "$out" ] || echo "$out"
     return 0
@@ -267,21 +273,21 @@ find() {
 }
 # (a) another runner replaced the stale folder with its fresh claim: it must survive, and this claim must fail
 freshq; AGENT=b; HOOK_JOB=r1.job; HOOK_NEW=fresh
-echo "x" > "$QROOT/pending/r1.job"; mkdir "$QROOT/claims/r1.job"; echo "c nonceA" > "$QROOT/claims/r1.job/owner"; touch -d '40 minutes ago' "$QROOT/claims/r1.job"
+echo "x" > "$QROOT/pending/r1.job"; mkdir "$QROOT/claims/r1.job"; echo "c nonceA" > "$QROOT/claims/r1.job/owner"; ago '40 minutes' "$QROOT/claims/r1.job"
 echo 1 > "$S/findhook"
 if claim_job r1.job > /dev/null; then bad "G1: a claim folder replaced by another runner's fresh claim was removed and taken over"
 else [ -d "$QROOT/claims/r1.job" ] && [ -f "$QROOT/pending/r1.job" ] && [ ! -f "$QROOT/running/r1.job" ] && ok || bad "G1: after a replaced claim folder the job moved or the other claim is gone"; fi
 rm -f "$S/findhook"
 # (b) replaced by a folder that also looks stale but holds another nonce: only the nonce re-check tells them apart
 freshq; AGENT=b; HOOK_JOB=r2.job; HOOK_NEW=staleowner
-echo "x" > "$QROOT/pending/r2.job"; mkdir "$QROOT/claims/r2.job"; echo "c nonceA" > "$QROOT/claims/r2.job/owner"; touch -d '40 minutes ago' "$QROOT/claims/r2.job"
+echo "x" > "$QROOT/pending/r2.job"; mkdir "$QROOT/claims/r2.job"; echo "c nonceA" > "$QROOT/claims/r2.job/owner"; ago '40 minutes' "$QROOT/claims/r2.job"
 echo 1 > "$S/findhook"
 if claim_job r2.job > /dev/null; then bad "G1: a claim folder with another nonce was removed (no nonce re-check)"
 else [ "$(cat "$QROOT/claims/r2.job/owner" 2>/dev/null)" = "d nonceB" ] && [ -f "$QROOT/pending/r2.job" ] && ok || bad "G1: the nonce re-check left the other claim damaged"; fi
 rm -f "$S/findhook"
 # (c) a loser: the folder is renamed away by someone else right before our rename; we must fail and not go on to mkdir
 freshq; AGENT=b; HOOK_JOB=r3.job; HOOK_NEW=gone
-echo "x" > "$QROOT/pending/r3.job"; mkdir "$QROOT/claims/r3.job"; echo "c nonceA" > "$QROOT/claims/r3.job/owner"; touch -d '40 minutes ago' "$QROOT/claims/r3.job"
+echo "x" > "$QROOT/pending/r3.job"; mkdir "$QROOT/claims/r3.job"; echo "c nonceA" > "$QROOT/claims/r3.job/owner"; ago '40 minutes' "$QROOT/claims/r3.job"
 echo 2 > "$S/findhook"
 if claim_job r3.job > /dev/null; then bad "G1: the loser of the stale-claim rename went on to claim the job"
 else [ -f "$QROOT/pending/r3.job" ] && [ ! -d "$QROOT/claims/r3.job" ] && [ ! -f "$QROOT/running/r3.job" ] && ok || bad "G1: the loser of the rename left a claim folder or moved the job"; fi

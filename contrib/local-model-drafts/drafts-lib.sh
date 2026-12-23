@@ -13,7 +13,7 @@ fq_log() { echo "$(date '+%m-%d %H:%M') $*" | tee -a "$LOGFILE"; }
 # worktree cannot add code the gate never saw; -buildvcs=false: go build never runs git to stamp version control data.
 GATEENV=("GOFLAGS=-mod=readonly -buildvcs=false" GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=0 GOSUMDB=off GOWORK=off GOENV=off
   HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY=)
-gatedgo() { env "${GATEENV[@]}" go "$@"; }
+gatedgo() { env ${GATEENV[@]+"${GATEENV[@]}"} go "$@"; }
 gatelines() { if [ -f "$GATE_LOG" ]; then wc -l < "$GATE_LOG"; else echo 0; fi; }
 
 fq_wt_path() { echo "$REPO/.claude/worktrees/cc-fq-$1"; }
@@ -91,7 +91,7 @@ fq_run_job() {
   [ "$DRY" = 1 ] && { echo "dry run without DRAFTS_RUN" > "$out"; return 1; }
   # REPO_WIN: the job's repository (run_one sets it from the job's repo key).
   powershell.exe -NoProfile -File "$R" -RepoPath "${REPO_WIN:?REPO_WIN is not set}" -BriefFile "$B\\$brief" \
-    -Worktree "$WT" -Base "$base" -MaxTurns "$turns" "${extra[@]}" > "$out" 2>&1
+    -Worktree "$WT" -Base "$base" -MaxTurns "$turns" ${extra[@]+"${extra[@]}"} > "$out" 2>&1
 }
 
 # Does the job's worktree hold changes? (the turn-limit-with-changes rule)
@@ -405,12 +405,12 @@ fq_hunt_checks() {
     for f in ${_testfiles[@]+"${_testfiles[@]}"}; do
       # Keep the found test: the worktree is removed after the job.
       cp "$W/$f" "$RD/$(basename "$f")" 2>/dev/null && echo "== kept $RD/$(basename "$f")"
-      echo "== on its own base ($base): $f"; gatedgo -C "$W" test "${TAGS[@]}" "./$pkg/" -run TestHunt -count=1 -v 2>&1 | tail -25
+      echo "== on its own base ($base): $f"; gatedgo -C "$W" test ${TAGS[@]+"${TAGS[@]}"} "./$pkg/" -run TestHunt -count=1 -v 2>&1 | tail -25
       [ "$other" = - ] && continue
       local C="$REPO/.claude/worktrees/cc-fq-$id-replay"
       fq_git -C "$REPO" worktree add --detach "$C" "$other" > /dev/null 2>&1
       cp "$W/$f" "$C/$f"
-      echo "== on the other branch ($other)"; gatedgo -C "$C" test "${TAGS[@]}" "./$pkg/" -run TestHunt -count=1 2>&1 | tail -15
+      echo "== on the other branch ($other)"; gatedgo -C "$C" test ${TAGS[@]+"${TAGS[@]}"} "./$pkg/" -run TestHunt -count=1 2>&1 | tail -15
       fq_git -C "$REPO" worktree remove --force "$C" > /dev/null 2>&1
     done
   } > "$RD/$id.checks" 2>&1
