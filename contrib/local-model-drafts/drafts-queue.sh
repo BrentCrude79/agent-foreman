@@ -931,9 +931,13 @@ fq_report_cut() {
   # (c) the note first: the continuation is a continuation only because this file names it
   mkdir -p "$RD" 2>/dev/null
   note=$RD/report-cut.txt
-  if ! { printf 'continuation: %s\n' "$rid"; printf 'branch: %s\n' "${cutb:-none}"; printf 'base: %s\n' "$base"
-         printf 'job: %s\n' "$f"; printf 'state: intended\n'; } > "$note.tmp" 2>/dev/null \
-     || ! mv -f "$note.tmp" "$note" 2>/dev/null; then
+  # (written, then moved, in two plain steps: bash 3.2 does not negate the status of a group whose redirection failed)
+  local wrote=0
+  if [ ! -d "$note" ] && { printf 'continuation: %s\n' "$rid"; printf 'branch: %s\n' "${cutb:-none}"; printf 'base: %s\n' "$base"
+         printf 'job: %s\n' "$f"; printf 'state: intended\n'; } > "$note.tmp" 2>/dev/null; then
+    if mv -f "$note.tmp" "$note" 2>/dev/null && [ -f "$note" ]; then wrote=1; fi
+  fi
+  if [ $wrote = 0 ]; then
     rm -f "$note.tmp" "$BDIR/$rbrief" 2>/dev/null
     fq_log "$id: could not write report-cut.txt; no report-only continuation queued"; return 1
   fi
